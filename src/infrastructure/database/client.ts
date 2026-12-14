@@ -1,0 +1,170 @@
+import { drizzle } from 'drizzle-orm/sqlite-proxy';
+import * as schema from './schema';
+import type { AppDatabase } from './drizzle-types';
+
+export const DATABASE_URL = 'sqlite:cajati.sqlite';
+
+interface TauriQueryResult {
+  rowsAffected: number;
+  lastInsertId?: number;
+}
+
+/**
+ * Subset of the Tauri SQL plugin used by the proxy. Keeping this interface
+ * local makes the adapter testable and avoids importing Tauri in web builds.
+ */
+export interface TauriSqlDatabase {
+  select<T>(query: string, bindValues?: unknown[]): Promise<T>;
+  execute(query: string, bindValues?: unknown[]): Promise<TauriQueryResult>;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function splitTopLevelList(value: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let depth = 0;
+  let quote: '"' | "'" | '`' | null = null;
+
+  for (const character of value) {
+    if (quote) {
+      current += character;
+      if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'" || character === '`') {
+      quote = character;
+      current += character;
+      continue;
+    }
+    if (character === '(') {
+      depth += 1;
+    } else if (character === ')') {
+      depth -= 1;
+    }
+
+    if (character === ',' && depth === 0) {
+      parts.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += character;
+  }
+
+  if (current.trim()) {
+    parts.push(current.trim());
+  }
+  return parts;
+}
+
+function extractSelectList(sql: string): string[] {
+  const normalized = sql.replace(/\s+/g, ' ').trim();
+  const selectMatch = /^select\s+(?:distinct\s+)?/i.exec(normalized);
+  if (!selectMatch) {
+    return [];
+  }
+
+  let depth = 0;
+  let quote: '"' | "'" | '`' | null = null;
+  const start = selectMatch[0].length;
+
+  for (let index = start; index < normalized.length; index += 1) {
+    const character = normalized[index];
+    if (quote) {
+      if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'" || character === '`') {
+      quote = character;
+      continue;
+    }
+    if (character === '(') {
+      depth += 1;
+      continue;
+    }
+    if (character === ')') {
+      depth -= 1;
+      continue;
+    }
+    if (depth === 0 && normalized.slice(index, index + 6).toLowerCase() === ' from ') {
+      return splitTopLevelList(normalized.slice(start, index));
+    }
+  }
+
+  return [];
+}
+
+function columnNameFromExpression(expression: string): string | null {
+  const aliasMatch = /\s+as\s+"?([^"\s]+)"?\s*$/i.exec(expression);
+  if (aliasMatch?.[1]) {
+    return aliasMatch[1];
+  }
+
+  if (expression === '*') {
+    return null;
+  }
+
+  const qualified = /"([^"]+)"\s*$/.exec(expression);
+  if (qualified?.[1]) {
+    return qualified[1];
+  }
+
+  const unquoted = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(expression);
+  return unquoted?.[1] ?? null;
+}
+
+/**
+ * Tauri SQL returns rows as objects. Drizzle's sqlite-proxy driver expects
+ * positional arrays, so we reconstruct the SELECT column order explicitly
+ * instead of relying on object key order.
+ */
+export function mapSelectRowsToArrays(
+  sql: string,
+  rows: ReadonlyArray<Record<string, unknown>>,
+): unknown[][] {
+  const columns = extractSelectList(sql)
+    .map(columnNameFromExpression)
+    .filter((column): column is string => column !== null);
+
+  if (columns.length === 0) {
+    return rows.map((row) => Object.values(row));
+  }
+
+  return rows.map((row) => columns.map((column) => row[column] ?? null));
+}
+
+export function createDrizzleProxy(database: TauriSqlDatabase): AppDatabase {
+  return drizzle(
+    async (sql, params, method) => {
+      if (method === 'run') {
+        await database.execute(sql, params);
+        return { rows: [] };
+      }
+
+      const rows = await database.select<Record<string, unknown>[]>(sql, params);
+      const arrays = mapSelectRowsToArrays(sql, rows);
+
+      if (method === 'get') {
+        return { rows: arrays[0] as unknown as unknown[] };
+      }
+      return { rows: arrays };
+    },
+    { schema },
+  );
+}
+
+export async function openTauriDatabase(): Promise<AppDatabase> {
+  if (!isTauriRuntime()) {
+    throw new Error('La base SQLite nativa solo está disponible dentro de Tauri.');
+  }
+
+  const { default: Database } = await import('@tauri-apps/plugin-sql');
+  const database = await Database.load(DATABASE_URL);
+  return createDrizzleProxy(database);
+}

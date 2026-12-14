@@ -1,0 +1,397 @@
+# 001 — Cobro de ticket y venta (POS MVP)
+
+- **Estado:** Borrador implementado (MVP v0.1), pendiente de aprobación formal.
+- **Módulo:** `pos` (Punto de Venta y Cobro).
+- **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 1 (RF-01.1 a RF-01.6) y §4 Modelo de Datos.
+- **Implementación:** `src/core/use-cases/checkout/complete-sale.ts`, `src/core/domain/{cart,tax,money}.ts`, `src/ui/modules/pos/PosPage.tsx`.
+- **Dependencias:** Módulo 2 (catálogo/inventario), Módulo 3 (turnos), Módulo 4 (clientes), Módulo 5 (usuarios/roles).
+
+> Los montos se expresan siempre en **centavos enteros** (`$15.50 MXN = 1550`). Las cantidades
+> usan hasta tres decimales para granel (`0.250 kg`). Ningún cálculo financiero usa `float`
+> para el importe almacenado.
+
+---
+
+## 1. Objetivo
+
+Registrar una venta de mostrador de forma rápida y segura: buscar o escanear productos,
+armar el ticket, calcular IVA/IEPS, cobrar con uno o varios métodos, descontar inventario y
+emitir un ticket no fiscal. La operación debe ser atómica, idempotente y utilizable sin conexión.
+
+## 2. Alcance
+
+### Incluido
+
+- Búsqueda instantánea por nombre, SKU o código de barras y captura por lector (Enter).
+- Productos por pieza, kilo, litro y paquete, incluidos granel con fracciones.
+- IVA 16 %, tasa 0 % y exento; IEPS por tasa o cuota fija por unidad.
+- Precios con impuestos incluidos (configurable por producto).
+- Pago en efectivo con cambio, tarjeta, SPEI, vales, crédito y pago mixto.
+- Validación de turno abierto, usuario activo y límite de crédito.
+- Idempotencia por llave de venta y rollback transaccional.
+- Descuento de inventario vía Kardex `OUT_SALE` y alerta de stock bajo.
+- Ticket imprimible de 58/80 mm mediante el diálogo del sistema.
+
+### Fuera de alcance de esta entrega
+
+- Tickets pausados / múltiples carritos (RF-01.3).
+- Impresión nativa ESC/POS, PDF o envío por WhatsApp (RF-01.6 se limita a `window.print()`).
+- Facturación CFDI 4.0, cancelaciones, devoluciones y descuentos manuales con PIN de supervisor.
+- Apertura/cierre de turno y cortes X/Z (Módulo 3).
+- Sincronización remota y multi-sucursal (Fase 3+).
+
+---
+
+## 3. Actores
+
+| Actor | Permiso en esta spec |
+| --- | --- |
+| Cajero (`CASHIER`) | Crear ventas dentro de su turno abierto, cobrar en cualquier método, consultar catálogo. |
+| Supervisor / Administrador | Mismos permisos de venta; en esta entrega no hay overrides de PIN. |
+| Sistema | Valida reglas, calcula impuestos, aplica inventario y emite eventos. |
+
+La autorización se evalúa en el caso de uso, no en la UI. Ocultar un botón nunca es un control
+de seguridad.
+
+---
+
+## 4. Historias de usuario
+
+1. **Como cajero** quiero escanear un código y presionar Enter para agregar el producto sin usar el ratón.
+2. **Como cajero** quiero capturar `0.250 kg` de un producto a granel y ver el importe exacto.
+3. **Como cajero** quiero cobrar en efectivo, ver el cambio y confirmar sin duplicar el ticket.
+4. **Como cajero** quiero combinar efectivo y tarjeta en un mismo ticket.
+5. **Como cajero** quiero vender a crédito a un cliente dentro de su límite.
+6. **Como dueño** quiero que una venta fallida no deje inventario ni saldos a medias.
+
+---
+
+## 5. Contratos de dominio
+
+### 5.1 Entrada del caso de uso
+
+```ts
+export interface CheckoutRequest {
+  idempotencyKey: string;      // 8–128 caracteres, estable durante reintentos
+  shiftId: string;
+  userId: string;
+  customerId?: string;         // obligatorio si algún pago es CREDIT
+  lines: Array<{
+    productId: string;
+    quantity: number;          // > 0, hasta 3 decimales efectivos, máx. 100 000
+    discountCents?: number;    // >= 0, no puede exceder el importe de la línea
+  }>;
+  payments: Array<{
+    method: 'CASH' | 'CARD' | 'TRANSFER' | 'VOUCHER' | 'CREDIT';
+    amountCents: number;       // entero > 0
+    reference?: string;        // máx. 120, opcional
+  }>;
+  cashTenderedCents?: number;  // efectivo físico recibido; >= parte en efectivo
+  notes?: string;              // máx. 500
+}
+```
+
+### 5.2 Esquemas Zod (contrato de validación)
+
+```ts
+const paymentMethodSchema = z.enum(['CASH', 'CARD', 'TRANSFER', 'VOUCHER', 'CREDIT']);
+
+const checkoutLineSchema = z.object({
+  productId: z.string().trim().min(1).max(64),
+  quantity: z.number().finite().positive().max(100_000),
+  discountCents: z.number().int().min(0).default(0),
+});
+
+const checkoutPaymentSchema = z.object({
+  method: paymentMethodSchema,
+  amountCents: z.number().int().positive(),
+  reference: z.string().trim().max(120).optional(),
+});
+
+const checkoutRequestSchema = z.object({
+  idempotencyKey: z.string().trim().min(8).max(128),
+  shiftId: z.string().trim().min(1).max(64),
+  userId: z.string().trim().min(1).max(64),
+  customerId: z.string().trim().min(1).max(64).optional(),
+  lines: z.array(checkoutLineSchema).min(1).max(200),
+  payments: z.array(checkoutPaymentSchema).min(1).max(8),
+  cashTenderedCents: z.number().int().min(0).optional(),
+  notes: z.string().trim().max(500).optional(),
+});
+```
+
+La validación de forma ocurre **antes** de abrir la transacción. Los errores de negocio usan
+`AppError` con un `code` estable; la UI muestra el mensaje y nunca el stack trace.
+
+### 5.3 Salida
+
+```ts
+interface CompleteSaleResult {
+  sale: Sale;        // folio, líneas congeladas, pagos, totales e impuestos
+  replayed: boolean; // true si la llave de idempotencia ya existía
+}
+```
+
+`SaleLine` conserva `productNameSnapshot`, `unitPriceCents`, `unitCostCents`, `quantity` e
+importes calculados. Cambios posteriores de precio no alteran tickets históricos.
+
+---
+
+## 6. Reglas de cálculo
+
+### 6.1 Tasas
+
+| Representación | Significado |
+| --- | --- |
+| `1600` | IVA 16 % (basis points) |
+| `0` | Tasa 0 % |
+| `-1` | Exento |
+| `800` | IEPS 8 % |
+| `taxIepsFixedCentsPerUnit > 0` | Cuota fija de IEPS por unidad |
+
+### 6.2 Orden de cálculo
+
+1. `gross = round(unitPrice × quantityMilli / 1000)` con redondeo half-up entero.
+2. `taxable = gross − discount`.
+3. Si el precio incluye impuestos:
+   - IEPS porcentual: `ieps = round(taxable × iepsBp / (10000 + iepsBp))`.
+   - IEPS cuota: `ieps = round(fixed × quantityMilli / 1000)`.
+   - Base para IVA: `taxable − ieps`.
+   - IVA: `iva = round((taxable − ieps) × ivaBp / (10000 + ivaBp))`.
+   - `total = taxable`.
+4. Si el precio no incluye impuestos:
+   - IEPS e IVA se suman sobre la base y `total = taxable + ieps + iva`.
+5. El descuento se aplica **antes** de impuestos.
+6. La suma de pagos debe ser **exactamente** `total`; el efectivo puede excederlo y genera cambio.
+
+Invariante verificada en pruebas: `subtotal + IVA + IEPS = total` para cada venta, sin
+diferencias de centavos.
+
+---
+
+## 7. Flujo del caso de uso
+
+1. `checkoutRequestSchema.parse(request)`.
+2. Abrir unidad de trabajo serializada (transacción).
+3. Buscar `idempotencyKey`; si existe, devolver la venta original con `replayed: true`.
+4. Validar turno existe, está `OPEN` y pertenece al `userId`.
+5. Validar usuario existe y está activo.
+6. Cargar productos, validar existencia, `active` y stock suficiente.
+7. Calcular carrito e impuestos.
+8. Validar suma de pagos, efectivo recibido, cliente y límite de crédito.
+9. Guardar venta con folio consecutivo y fecha UTC.
+10. Aplicar movimientos `OUT_SALE` en el Kardex y actualizar la proyección de stock.
+11. Incrementar deuda del cliente si hay pago `CREDIT`.
+12. Confirmar transacción y publicar `sale.completed` con productos en stock bajo.
+13. Cualquier fallo revierte venta, folio, inventario y deuda.
+
+La UI conserva la misma `idempotencyKey` mientras el modal de cobro permanece montado; un
+doble clic o reintento no genera un segundo ticket.
+
+---
+
+## 8. Comportamiento de UI
+
+- **F1:** abre el cobro si hay ticket. **F2 / Ctrl+K:** enfoca la búsqueda. **Esc:** cierra el
+  cobro, luego el ticket, luego limpia la búsqueda.
+- Enter en la búsqueda: agrega coincidencia exacta de código/SKU; si hay un único resultado,
+  lo agrega; si no, informa sin agregar nada.
+- El carrito limita la cantidad al stock disponible (productos con `trackInventory`).
+- El cobro en efectivo sugiere importes redondeados y muestra el cambio en vivo.
+- El pago mixto exige efectivo mayor a cero y menor al total.
+- El crédito exige cliente y valida `deuda + cargo ≤ límite`.
+- Al confirmar se muestra un ticket imprimible con desglose de IVA/IEPS y métodos de pago.
+- El layout es operable con teclado y táctil en escritorio, tablet y móvil.
+
+---
+
+## 9. Criterios de aceptación (Gherkin)
+
+### CA-01 — Venta en efectivo con cambio
+
+```gherkin
+Dado un turno abierto de la cajera Ana
+Y un producto con precio de $19.00 con IVA e IEPS incluidos
+Cuando registra 1 unidad y recibe $20.00 en efectivo
+Entonces la venta se guarda con total de $19.00
+Y el cambio es de $1.00
+Y el stock disminuye en 1
+Y se emite sale.completed una sola vez
+```
+
+### CA-02 — IVA 16 %, tasa 0 % y exento
+
+```gherkin
+Dado un ticket con un producto gravado al 16 %, uno al 0 % y uno exento
+Cuando se calcula el total
+Entonces cada línea desglosa su IVA según su tasa
+Y la suma de subtotal, IVA e IEPS es igual al total
+Y el producto exento no genera IVA
+```
+
+### CA-03 — IEPS porcentual y cuota fija
+
+```gherkin
+Dado un producto con IEPS 8 % incluido en el precio
+Y otro con cuota fija de IEPS por unidad
+Cuando se cobran cantidades enteras o fraccionarias
+Entonces el IEPS se calcula antes del IVA
+Y el importe se redondea half-up a centavos enteros
+```
+
+### CA-04 — Granel
+
+```gherkin
+Dado un producto a granel de $32.90 por kg
+Cuando el cajero captura 0.250 kg
+Entonces la línea muestra 0.250 kg
+Y el importe es $8.23
+Y el stock se descuenta en 0.25 kg
+```
+
+### CA-05 — Pago mixto
+
+```gherkin
+Dado un ticket de $73.45
+Cuando aplica $50.00 en efectivo y $23.45 con tarjeta
+Entonces se guardan dos pagos que suman exactamente $73.45
+Y no se registra cambio
+```
+
+### CA-06 — Crédito dentro del límite
+
+```gherkin
+Dado un cliente con límite de $200.00 y deuda de $0.00
+Cuando cobra $19.00 a crédito
+Entonces la venta se completa
+Y la deuda del cliente queda en $19.00
+```
+
+### CA-07 — Crédito sin cliente o excedido
+
+```gherkin
+Dado un pago a crédito sin cliente seleccionado
+Cuando confirma el cobro
+Entonces se rechaza con CREDIT_REQUIRES_CUSTOMER
+Y no se escribe ninguna venta
+
+Dado un cliente cuyo límite se excedería con el cargo
+Cuando confirma el cobro
+Entonces se rechaza con CREDIT_LIMIT_EXCEEDED
+Y la deuda permanece sin cambios
+```
+
+### CA-08 — Stock insuficiente
+
+```gherkin
+Dado un producto con 3 unidades
+Cuando intenta vender 99
+Entonces se rechaza con INSUFFICIENT_STOCK
+Y no se crea venta ni movimiento de Kardex
+Y el stock sigue en 3
+```
+
+### CA-09 — Turno cerrado o ajeno
+
+```gherkin
+Dado un turno cerrado o perteneciente a otro usuario
+Cuando intenta cobrar
+Entonces se rechaza con SHIFT_NOT_OPEN o SHIFT_USER_MISMATCH
+Y no se altera el inventario
+```
+
+### CA-10 — Idempotencia
+
+```gherkin
+Dada una venta confirmada con llave "abc-123"
+Cuando el mismo request se envía de nuevo
+Entonces se devuelve la venta original con replayed = true
+Y existe una sola venta
+Y el stock se descontó una sola vez
+```
+
+### CA-11 — Rollback
+
+```gherkin
+Dado que el registro del Kardex o de la deuda falla
+Cuando se procesa la venta
+Entonces la transacción se revierte por completo
+Y no quedan venta, folio consumido, movimiento ni deuda parcial
+```
+
+### CA-12 — Validación de entrada
+
+```gherkin
+Dada una llave de idempotencia menor a 8 caracteres, un carrito vacío, una cantidad negativa
+o un método de pago desconocido
+Cuando se invoca el caso de uso
+Entonces Zod rechaza la solicitud antes de abrir la transacción
+Y no se escribe ningún dato
+```
+
+---
+
+## 10. Errores de aplicación
+
+| Código | Causa | Efecto |
+| --- | --- | --- |
+| `EMPTY_CART` | Carrito sin líneas al calcular | Rechazo |
+| `INVALID_QUANTITY` | Cantidad ≤ 0 o no finita | Rechazo |
+| `INVALID_PRICE` | Monto no entero o negativo | Rechazo |
+| `INVALID_DISCOUNT` | Descuento mayor al importe | Rechazo |
+| `INVALID_TAX_RATE` | Tasa fuera de rango | Rechazo |
+| `PRODUCT_NOT_FOUND` / `PRODUCT_INACTIVE` | Producto inexistente o dado de baja | Rechazo |
+| `INSUFFICIENT_STOCK` | Cantidad mayor al stock | Rechazo |
+| `SHIFT_NOT_FOUND` / `SHIFT_NOT_OPEN` / `SHIFT_USER_MISMATCH` | Turno inválido | Rechazo |
+| `USER_NOT_FOUND` / `USER_INACTIVE` | Usuario inválido | Rechazo |
+| `PAYMENT_AMOUNT_MISMATCH` | Suma de pagos ≠ total | Rechazo |
+| `CASH_TENDER_INVALID` | Efectivo recibido insuficiente o sin pago en efectivo | Rechazo |
+| `CREDIT_REQUIRES_CUSTOMER` | Crédito sin cliente | Rechazo |
+| `CUSTOMER_NOT_FOUND` | Cliente inexistente | Rechazo |
+| `CREDIT_LIMIT_EXCEEDED` | Deuda + cargo > límite | Rechazo |
+| `TAX_CONFIGURATION_INVALID` | Configuración fiscal inconsistente | Rechazo |
+
+Los códigos son estables y transportables; en una futura API se mapean a RFC 9457.
+
+---
+
+## 11. Requisitos no funcionales
+
+- **Rendimiento:** filtrado de catálogo en memoria percibido < 50 ms para 200 productos;
+  escritura de venta en una sola transacción.
+- **Concurrencia:** la unidad de trabajo serializa operaciones; dos cobros simultáneos no
+  comparten folio.
+- **Seguridad:** validación Zod en el límite, autorización en el caso de uso, sin `any`,
+  sin SQL concatenado, sin logs de datos sensibles.
+- **Privacidad:** el ticket muestra solo nombre del cajero; no imprime RFC del cliente ni
+  datos fiscales en esta entrega.
+- **Accesibilidad:** foco visible, etiquetas ARIA, contraste alto, objetivos táctiles ≥ 36 px,
+  navegación completa por teclado.
+- **Impresión:** ancho de 72 mm dentro de una página de 80 mm; `@media print` oculta la UI.
+
+---
+
+## 12. Trazabilidad de pruebas
+
+| Área | Archivo |
+| --- | --- |
+| Venta, idempotencia, stock, turno, crédito, rollback, validación | `src/core/use-cases/checkout/complete-sale.test.ts` |
+| Carrito, descuentos, granel, cuadratura | `src/core/domain/cart.test.ts` |
+| IVA 16/0/exento, IEPS tasa/cuota, precios sin impuestos | `src/core/domain/tax.test.ts` |
+
+Comando: `npm test`. La suite debe permanecer en verde; no se permite omitir o debilitar
+pruebas para integrar cambios.
+
+---
+
+## 13. Riesgos y pendientes conocidos
+
+1. **Atomicidad en Tauri SQL:** `@tauri-apps/plugin-sql` usa un pool de conexiones; un
+   `BEGIN`/`COMMIT` emitido como sentencias separadas no garantiza la misma conexión. Antes de
+   usar el adaptador Drizzle para escrituras financieras se requiere un comando Rust con una
+   conexión única o una transacción nativa del plugin.
+2. **Unit snapshot en ticket:** `SaleLine` aún no persiste la unidad; la UI consulta el
+   catálogo para mostrar `kg`/`L`. Persistirla es un cambio de esquema pendiente.
+3. **Sin impresión ESC/POS nativa:** solo `window.print()`.
+4. **Sin autenticación PIN:** el usuario y turno demo están fijos en el composition root.
+5. **Descuentos:** el dominio los soporta, pero la UI de esta entrega envía `0`.

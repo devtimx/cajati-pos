@@ -1,0 +1,23 @@
+node_modules
+dist
+dist-ssr
+coverage
+*.local
+*.log
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea
+
+# Tauri / Rust
+src-tauri/target
+src-tauri/gen/schemas
+src-tauri/gen/android
+src-tauri/gen/apple
+
+# Local databases and backups
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+cajati.sqlite
