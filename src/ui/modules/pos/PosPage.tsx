@@ -19,12 +19,13 @@ import { CartPanel } from '../../components/CartPanel';
 import { PaymentModal } from '../../components/PaymentModal';
 import { ProductCard } from '../../components/ProductCard';
 import { ReceiptModal } from '../../components/ReceiptModal';
-import { Sidebar } from '../../components/Sidebar';
 import { useCartTotals } from '../../hooks/use-cart-totals';
 import { useCatalog } from '../../hooks/use-catalog';
 import { usePosHotkeys } from '../../hooks/use-hotkeys';
 import { formatLongDate, formatQuantity, formatTime } from '../../lib/format';
 import { usePosStore } from '../../store/pos-store';
+import { useSessionStore } from '../../store/session-store';
+import { businessNameOf, useSettingsStore } from '../../store/settings-store';
 
 function StatCard({
   icon: Icon,
@@ -68,6 +69,12 @@ export function PosPage() {
   const showNotice = usePosStore((state) => state.showNotice);
   const closePayment = usePosStore((state) => state.closePayment);
   const closeReceipt = usePosStore((state) => state.closeReceipt);
+
+  const activeShift = useSessionStore((state) => state.activeShift);
+  const hydrated = useSessionStore((state) => state.hydrated);
+  const sessionUser = useSessionStore((state) => state.user);
+  const settings = useSettingsStore((state) => state.settings);
+  const shiftOpen = activeShift?.status === 'OPEN';
 
   const totals = useCartTotals();
   usePosHotkeys();
@@ -166,20 +173,28 @@ export function PosPage() {
   const cartItemCount = cart.reduce((total, entry) => total + entry.quantity, 0);
 
   return (
-    <div className="flex min-h-dvh flex-col lg:h-dvh lg:flex-row lg:overflow-hidden">
-      <Sidebar />
-
+    <>
       <main className="flex min-w-0 flex-1 flex-col gap-4 p-3 sm:p-5 lg:min-h-0 lg:overflow-hidden">
         <header className="flex shrink-0 flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div className="flex min-w-0 items-center gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="truncate text-lg font-bold tracking-tight text-ink sm:text-xl">
-                  {appContainer.businessName}
+                  {businessNameOf(settings)}
                 </h1>
-                <span className="hidden items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 px-2 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-accent sm:flex">
-                  <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
-                  Turno abierto
+                <span
+                  className={[
+                    'hidden items-center gap-1.5 rounded-full border px-2 py-1 text-[10px] font-bold uppercase tracking-[0.12em] sm:flex',
+                    shiftOpen
+                      ? 'border-accent/30 bg-accent/10 text-accent'
+                      : 'border-warning/30 bg-warning/10 text-warning',
+                  ].join(' ')}
+                >
+                  <span
+                    className={['h-1.5 w-1.5 rounded-full', shiftOpen ? 'bg-accent' : 'bg-warning'].join(' ')}
+                    aria-hidden="true"
+                  />
+                  {!hydrated ? 'Cargando turno…' : shiftOpen ? 'Turno abierto' : 'Sin turno'}
                 </span>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
@@ -225,9 +240,15 @@ export function PosPage() {
               <UserRound size={17} aria-hidden="true" />
             </span>
             <div>
-              <p className="text-xs font-semibold text-ink">{appContainer.activeUser.name}</p>
+              <p className="text-xs font-semibold text-ink">{sessionUser?.name ?? 'Sin sesión'}</p>
               <p className="text-[10px] uppercase tracking-wide text-subtle">
-                {appContainer.activeUser.role === 'CASHIER' ? 'Cajera' : appContainer.activeUser.role}
+                {sessionUser?.role === 'CASHIER'
+                  ? 'Cajera'
+                  : sessionUser?.role === 'ADMIN'
+                    ? 'Administrador'
+                    : sessionUser?.role === 'SUPERVISOR'
+                      ? 'Supervisor'
+                      : ''}
               </p>
             </div>
           </div>
@@ -376,14 +397,18 @@ export function PosPage() {
             </div>
           </section>
 
-          <CartPanel totals={totals} />
+          <CartPanel totals={totals} shiftOpen={shiftOpen} />
         </div>
       </main>
 
-      {paymentOpen && totals && (
-        <PaymentModal totalCents={totals.totalCents} onClose={closePayment} />
+      {paymentOpen && totals && activeShift && shiftOpen && (
+        <PaymentModal
+          totalCents={totals.totalCents}
+          shiftId={activeShift.id}
+          onClose={closePayment}
+        />
       )}
       {receiptOpen && lastSale && <ReceiptModal sale={lastSale} onClose={closeReceipt} />}
-    </div>
+    </>
   );
 }

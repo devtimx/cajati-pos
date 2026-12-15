@@ -36,6 +36,7 @@ interface PosState {
   decrement: (productId: string) => void;
   remove: (productId: string) => void;
   clearCart: () => void;
+  resetShiftSummary: () => void;
   openPayment: () => void;
   closePayment: () => void;
   closeReceipt: () => void;
@@ -132,6 +133,7 @@ export const usePosStore = create<PosState>()((set, get) => ({
     set((state) => ({ cart: state.cart.filter((entry) => entry.product.id !== productId) })),
 
   clearCart: () => set({ cart: [] }),
+  resetShiftSummary: () => set({ shiftSummary: { saleCount: 0, totalCents: 0 } }),
   openPayment: () => {
     if (get().cart.length > 0) {
       set({ paymentOpen: true });

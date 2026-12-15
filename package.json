@@ -16,6 +16,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@sqlite.org/sqlite-wasm": "3.55.0-build1",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-sql": "^2.7.0",
     "drizzle-orm": "^0.45.4",

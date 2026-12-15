@@ -1,4 +1,4 @@
-import type { Product } from '../../core/domain/entities';
+import type { Category, Product, User } from '../../core/domain/entities';
 import type { InMemoryState } from '../repositories/in-memory/in-memory-database';
 
 interface DemoProductInput {
@@ -45,6 +45,49 @@ function createProduct(input: DemoProductInput, now: Date): Product {
     syncStatus: 'LOCAL',
   };
 }
+
+const DEMO_USERS: User[] = [
+  {
+    id: 'user-ana',
+    name: 'Ana López',
+    role: 'CASHIER',
+    active: true,
+    pinHash:
+      'pbkdf2-sha256$120000$a1b2c3d4e5f60718293a4b5c6d7e8f90$1563ba0f34828ccdc9077a5276c16923136c56877c316864af21f385dc992466',
+    failedPinAttempts: 0,
+    lockedUntil: null,
+  },
+  {
+    id: 'user-admin',
+    name: 'Diego Ramírez',
+    role: 'ADMIN',
+    active: true,
+    pinHash:
+      'pbkdf2-sha256$120000$0f1e2d3c4b5a69788796a5b4c3d2e1f0$ab726583ffea674d6c849496cf1d86813476b323c93f2e3fbaa864b58f9ebcf9',
+    failedPinAttempts: 0,
+    lockedUntil: null,
+  },
+  {
+    id: 'user-sofia',
+    name: 'Sofía Torres',
+    role: 'SUPERVISOR',
+    active: true,
+    pinHash:
+      'pbkdf2-sha256$120000$11223344556677889900aabbccddeeff$574f9f3e13e1d68ad4fe8967119ba80d43e6817ba35dac39f5baed8bd080e20f',
+    failedPinAttempts: 0,
+    lockedUntil: null,
+  },
+];
+
+const DEMO_CATEGORIES: Category[] = [
+  { id: 'cat-bebidas', name: 'Bebidas', color: '#38bdf8' },
+  { id: 'cat-botanas', name: 'Botanas', color: '#f59e0b' },
+  { id: 'cat-panaderia', name: 'Panadería', color: '#a78bfa' },
+  { id: 'cat-lacteos', name: 'Lácteos', color: '#4ade80' },
+  { id: 'cat-despensa', name: 'Despensa', color: '#f472b6' },
+  { id: 'cat-limpieza', name: 'Limpieza', color: '#2dd4bf' },
+  { id: 'cat-frutas', name: 'Frutas y verduras', color: '#84cc16' },
+];
 
 export function createDemoState(now = new Date()): InMemoryState {
   const products: Product[] = [
@@ -244,20 +287,8 @@ export function createDemoState(now = new Date()): InMemoryState {
   ];
 
   return {
-    users: [
-      {
-        id: 'user-ana',
-        name: 'Ana López',
-        role: 'CASHIER',
-        active: true,
-      },
-      {
-        id: 'user-admin',
-        name: 'Diego Ramírez',
-        role: 'ADMIN',
-        active: true,
-      },
-    ],
+    users: structuredClone(DEMO_USERS),
+    categories: structuredClone(DEMO_CATEGORIES),
     products,
     customers: [
       {
@@ -269,9 +300,12 @@ export function createDemoState(now = new Date()): InMemoryState {
         zipCode: '06700',
         creditLimitCents: 20_000,
         currentDebtCents: 0,
+        active: true,
         createdAt: now,
+        updatedAt: now,
       },
     ],
+    customerPayments: [],
     shifts: [
       {
         id: 'shift-ana-001',
@@ -281,11 +315,35 @@ export function createDemoState(now = new Date()): InMemoryState {
         openingCashCents: 50_000,
         expectedCashCents: null,
         declaredCashCents: null,
+        differenceCents: null,
+        notes: null,
         status: 'OPEN',
       },
     ],
     sales: [],
     inventoryMovements: [],
+    cashMovements: [
+      {
+        id: 'cash-opening-ana-001',
+        shiftId: 'shift-ana-001',
+        userId: 'user-ana',
+        type: 'OPENING',
+        amountCents: 50_000,
+        referenceType: 'SHIFT',
+        referenceId: 'shift-ana-001',
+        notes: null,
+        createdAt: now,
+        syncStatus: 'LOCAL',
+      },
+    ],
+    auditLogs: [],
+    settings: {
+      businessName: 'Abarrotes La Esquina',
+      rfc: 'XAXX010101000',
+      address: 'Av. Reforma 123, Col. Centro, Ciudad de México',
+      phone: '555 000 0000',
+      ticketFooter: '¡Gracias por su compra!',
+    },
     nextFolio: 1,
   };
 }

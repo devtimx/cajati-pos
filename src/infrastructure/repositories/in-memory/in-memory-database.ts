@@ -1,12 +1,21 @@
 import type {
+  AuditLogEntry,
+  BusinessSettings,
+  CashMovement,
   CashShift,
+  Category,
   Customer,
+  CustomerPayment,
   InventoryMovement,
   Product,
   Sale,
   User,
 } from '../../../core/domain/entities';
+import { stockDeltaOf } from '../../../core/domain/inventory';
 import type {
+  AuditLogRepository,
+  CashMovementRepository,
+  CategoryRepository,
   CheckoutRepositories,
   CheckoutUnitOfWork,
   CustomerRepository,
@@ -14,17 +23,23 @@ import type {
   ProductRepository,
   ProductSearchQuery,
   SaleRepository,
+  SettingsRepository,
   ShiftRepository,
   UserRepository,
 } from '../../../core/ports/repositories';
 
 export interface InMemoryState {
   users: User[];
+  categories: Category[];
   products: Product[];
   customers: Customer[];
+  customerPayments: CustomerPayment[];
   shifts: CashShift[];
   sales: Sale[];
   inventoryMovements: InventoryMovement[];
+  cashMovements: CashMovement[];
+  auditLogs: AuditLogEntry[];
+  settings: BusinessSettings;
   nextFolio: number;
 }
 
@@ -63,6 +78,42 @@ class InMemoryProductRepository implements ProductRepository {
       })
       .sort((left, right) => left.name.localeCompare(right.name, 'es-MX'));
   }
+
+  async listAll(): Promise<Product[]> {
+    return structuredClone(
+      [...this.holder.state.products].sort((left, right) =>
+        left.name.localeCompare(right.name, 'es-MX'),
+      ),
+    );
+  }
+
+  async save(product: Product): Promise<void> {
+    this.holder.state.products.push(structuredClone(product));
+  }
+
+  async update(product: Product): Promise<void> {
+    const index = this.holder.state.products.findIndex((item) => item.id === product.id);
+    if (index < 0) {
+      throw new Error(`Producto inexistente: ${product.id}`);
+    }
+    this.holder.state.products[index] = structuredClone(product);
+  }
+}
+
+class InMemoryCategoryRepository implements CategoryRepository {
+  constructor(private readonly holder: StateHolder) {}
+
+  async list(): Promise<Category[]> {
+    return structuredClone(
+      [...this.holder.state.categories].sort((left, right) =>
+        left.name.localeCompare(right.name, 'es-MX'),
+      ),
+    );
+  }
+
+  async save(category: Category): Promise<void> {
+    this.holder.state.categories.push(structuredClone(category));
+  }
 }
 
 class InMemorySaleRepository implements SaleRepository {
@@ -70,6 +121,23 @@ class InMemorySaleRepository implements SaleRepository {
 
   async findByIdempotencyKey(idempotencyKey: string): Promise<Sale | null> {
     return this.holder.state.sales.find((sale) => sale.idempotencyKey === idempotencyKey) ?? null;
+  }
+
+  async listByShiftId(shiftId: string): Promise<Sale[]> {
+    return structuredClone(this.holder.state.sales.filter((sale) => sale.shiftId === shiftId));
+  }
+
+  async listBetween(from: Date, to: Date): Promise<Sale[]> {
+    const fromTime = from.getTime();
+    const toTime = to.getTime();
+    return structuredClone(
+      this.holder.state.sales
+        .filter((sale) => {
+          const time = sale.createdAt.getTime();
+          return time >= fromTime && time <= toTime;
+        })
+        .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime()),
+    );
   }
 
   async nextFolio(): Promise<number> {
@@ -91,9 +159,53 @@ class InMemoryShiftRepository implements ShiftRepository {
   }
 
   async findOpenByUserId(userId: string): Promise<CashShift | null> {
-    return (
-      this.holder.state.shifts.find((shift) => shift.userId === userId && shift.status === 'OPEN') ??
-      null
+    const shift =
+      this.holder.state.shifts.find((item) => item.userId === userId && item.status === 'OPEN') ??
+      null;
+    return shift ? structuredClone(shift) : null;
+  }
+
+  async save(shift: CashShift): Promise<void> {
+    this.holder.state.shifts.push(structuredClone(shift));
+  }
+
+  async update(shift: CashShift): Promise<void> {
+    const index = this.holder.state.shifts.findIndex((item) => item.id === shift.id);
+    if (index < 0) {
+      throw new Error(`Turno inexistente: ${shift.id}`);
+    }
+    this.holder.state.shifts[index] = structuredClone(shift);
+  }
+}
+
+class InMemoryCashMovementRepository implements CashMovementRepository {
+  constructor(private readonly holder: StateHolder) {}
+
+  async append(movement: CashMovement): Promise<void> {
+    this.holder.state.cashMovements.push(structuredClone(movement));
+  }
+
+  async listByShiftId(shiftId: string): Promise<CashMovement[]> {
+    return structuredClone(
+      this.holder.state.cashMovements
+        .filter((movement) => movement.shiftId === shiftId)
+        .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime()),
+    );
+  }
+}
+
+class InMemoryAuditLogRepository implements AuditLogRepository {
+  constructor(private readonly holder: StateHolder) {}
+
+  async append(entry: AuditLogEntry): Promise<void> {
+    this.holder.state.auditLogs.push(structuredClone(entry));
+  }
+
+  async listRecent(limit = 50): Promise<AuditLogEntry[]> {
+    return structuredClone(
+      [...this.holder.state.auditLogs]
+        .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())
+        .slice(0, limit),
     );
   }
 }
@@ -106,9 +218,31 @@ class InMemoryCustomerRepository implements CustomerRepository {
   }
 
   async list(): Promise<Customer[]> {
-    return [...this.holder.state.customers].sort((left, right) =>
-      left.name.localeCompare(right.name, 'es-MX'),
+    return structuredClone(
+      this.holder.state.customers
+        .filter((customer) => customer.active)
+        .sort((left, right) => left.name.localeCompare(right.name, 'es-MX')),
     );
+  }
+
+  async listAll(): Promise<Customer[]> {
+    return structuredClone(
+      [...this.holder.state.customers].sort((left, right) =>
+        left.name.localeCompare(right.name, 'es-MX'),
+      ),
+    );
+  }
+
+  async save(customer: Customer): Promise<void> {
+    this.holder.state.customers.push(structuredClone(customer));
+  }
+
+  async update(customer: Customer): Promise<void> {
+    const index = this.holder.state.customers.findIndex((item) => item.id === customer.id);
+    if (index < 0) {
+      throw new Error(`Cliente inexistente: ${customer.id}`);
+    }
+    this.holder.state.customers[index] = structuredClone(customer);
   }
 
   async addDebt(customerId: string, amountCents: number): Promise<void> {
@@ -117,13 +251,61 @@ class InMemoryCustomerRepository implements CustomerRepository {
       customer.currentDebtCents += amountCents;
     }
   }
+
+  async applyPayment(payment: CustomerPayment): Promise<void> {
+    const customer = this.holder.state.customers.find(
+      (candidate) => candidate.id === payment.customerId,
+    );
+    if (!customer) {
+      throw new Error(`Cliente inexistente para abono: ${payment.customerId}`);
+    }
+    customer.currentDebtCents = Math.max(0, customer.currentDebtCents - payment.amountCents);
+    this.holder.state.customerPayments.push(structuredClone(payment));
+  }
+
+  async listPayments(customerId: string): Promise<CustomerPayment[]> {
+    return structuredClone(
+      this.holder.state.customerPayments
+        .filter((payment) => payment.customerId === customerId)
+        .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime()),
+    );
+  }
 }
 
 class InMemoryUserRepository implements UserRepository {
   constructor(private readonly holder: StateHolder) {}
 
   async findById(id: string): Promise<User | null> {
-    return this.holder.state.users.find((user) => user.id === id) ?? null;
+    const user = this.holder.state.users.find((candidate) => candidate.id === id);
+    return user ? structuredClone(user) : null;
+  }
+
+  async findByName(name: string): Promise<User | null> {
+    const normalized = name.trim().toLocaleLowerCase('es-MX');
+    const user = this.holder.state.users.find(
+      (candidate) => candidate.name.trim().toLocaleLowerCase('es-MX') === normalized,
+    );
+    return user ? structuredClone(user) : null;
+  }
+
+  async list(): Promise<User[]> {
+    return structuredClone(
+      [...this.holder.state.users].sort((left, right) =>
+        left.name.localeCompare(right.name, 'es-MX'),
+      ),
+    );
+  }
+
+  async save(user: User): Promise<void> {
+    this.holder.state.users.push(structuredClone(user));
+  }
+
+  async update(user: User): Promise<void> {
+    const index = this.holder.state.users.findIndex((item) => item.id === user.id);
+    if (index < 0) {
+      throw new Error(`Usuario inexistente: ${user.id}`);
+    }
+    this.holder.state.users[index] = structuredClone(user);
   }
 }
 
@@ -137,26 +319,46 @@ class InMemoryInventoryRepository implements InventoryRepository {
         throw new Error(`Producto inexistente en Kardex: ${movement.productId}`);
       }
 
-      if (movement.type === 'OUT_SALE') {
-        product.stock -= movement.quantity;
-      } else {
-        product.stock += movement.quantity;
-      }
+      product.stock += stockDeltaOf(movement);
       product.updatedAt = movement.createdAt;
       product.syncStatus = 'PENDING';
       this.holder.state.inventoryMovements.push(structuredClone(movement));
     }
+  }
+
+  async listMovements(productId?: string): Promise<InventoryMovement[]> {
+    return structuredClone(
+      this.holder.state.inventoryMovements
+        .filter((movement) => !productId || movement.productId === productId)
+        .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime()),
+    );
+  }
+}
+
+class InMemorySettingsRepository implements SettingsRepository {
+  constructor(private readonly holder: StateHolder) {}
+
+  async get(): Promise<BusinessSettings> {
+    return structuredClone(this.holder.state.settings);
+  }
+
+  async save(settings: BusinessSettings): Promise<void> {
+    this.holder.state.settings = structuredClone(settings);
   }
 }
 
 function createRepositories(holder: StateHolder): CheckoutRepositories {
   return {
     products: new InMemoryProductRepository(holder),
+    categories: new InMemoryCategoryRepository(holder),
     sales: new InMemorySaleRepository(holder),
     shifts: new InMemoryShiftRepository(holder),
     customers: new InMemoryCustomerRepository(holder),
     users: new InMemoryUserRepository(holder),
     inventory: new InMemoryInventoryRepository(holder),
+    cashMovements: new InMemoryCashMovementRepository(holder),
+    auditLogs: new InMemoryAuditLogRepository(holder),
+    settings: new InMemorySettingsRepository(holder),
   };
 }
 
@@ -170,10 +372,13 @@ export class InMemoryDatabase implements CheckoutUnitOfWork {
   readonly repositories: CheckoutRepositories;
 
   constructor(seed: Omit<InMemoryState, 'nextFolio'> & { nextFolio?: number }) {
-    this.state = {
-      ...cloneState({ ...seed, nextFolio: seed.nextFolio ?? 1 }),
-    };
+    this.state = cloneState({ ...seed, nextFolio: seed.nextFolio ?? 1 });
     this.repositories = createRepositories(this);
+  }
+
+  /** Replaces the whole in-memory snapshot (used by backup restore). */
+  replaceState(next: Omit<InMemoryState, 'nextFolio'> & { nextFolio?: number }): void {
+    this.state = cloneState({ ...next, nextFolio: next.nextFolio ?? 1 });
   }
 
   run<T>(work: (repositories: CheckoutRepositories) => Promise<T>): Promise<T> {

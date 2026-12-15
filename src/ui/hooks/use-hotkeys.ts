@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { usePosStore } from '../store/pos-store';
+import { useSessionStore } from '../store/session-store';
 
 function focusProductSearch(): void {
   const input = document.getElementById('product-search');
@@ -17,7 +18,12 @@ export function usePosHotkeys(): void {
       if (event.key === 'F1') {
         event.preventDefault();
         if (!state.receiptOpen) {
-          state.openPayment();
+          const shift = useSessionStore.getState().activeShift;
+          if (shift?.status === 'OPEN') {
+            state.openPayment();
+          } else {
+            state.showNotice('No hay un turno abierto. Ábrelo en la sección Turnos.', 'error');
+          }
         }
         return;
       }

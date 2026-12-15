@@ -5,8 +5,17 @@ import { createDemoState } from '../../../infrastructure/database/demo-seed';
 import { InMemoryDatabase } from '../../../infrastructure/repositories/in-memory/in-memory-database';
 import { CompleteSale } from './complete-sale';
 import type { CheckoutRequest } from '../../validators/checkout';
+import type { AuthorizeSupervisor } from '../security/authorize-supervisor';
+import { AuthorizeSupervisor as RealAuthorizeSupervisor } from '../security/authorize-supervisor';
+import { WebCryptoPinHasher } from '../../../infrastructure/security/webcrypto-pin-hasher';
 
 const FIXED_DATE = new Date('2026-12-14T12:00:00.000Z');
+
+const authorizeSupervisor = {
+  execute: vi.fn(async () => {
+    throw new Error('La autorización no debe invocarse sin descuentos manuales.');
+  }),
+} as unknown as AuthorizeSupervisor;
 
 function sequentialIds() {
   let sequence = 0;
@@ -40,6 +49,7 @@ describe('CompleteSale', () => {
       clock: { now: () => FIXED_DATE },
       idGenerator: sequentialIds(),
       eventBus,
+      authorizeSupervisor,
     });
   });
 
@@ -169,6 +179,7 @@ describe('CompleteSale', () => {
           work({
             ...repositories,
             inventory: {
+              ...repositories.inventory,
               applyMovements: async () => {
                 throw new Error('falló el Kardex');
               },
@@ -181,6 +192,7 @@ describe('CompleteSale', () => {
       clock: { now: () => FIXED_DATE },
       idGenerator: sequentialIds(),
       eventBus,
+      authorizeSupervisor,
     });
 
     await expect(failingUseCase.execute(buildRequest())).rejects.toThrow('falló el Kardex');
@@ -257,6 +269,11 @@ describe('CompleteSale', () => {
             customers: {
               findById: (customerId) => repositories.customers.findById(customerId),
               list: () => repositories.customers.list(),
+              listAll: () => repositories.customers.listAll(),
+              save: (customer) => repositories.customers.save(customer),
+              update: (customer) => repositories.customers.update(customer),
+              applyPayment: (payment) => repositories.customers.applyPayment(payment),
+              listPayments: (customerId) => repositories.customers.listPayments(customerId),
               addDebt: async (customerId, amountCents) => {
                 await repositories.customers.addDebt(customerId, amountCents);
                 throw new Error('falló el registro del abono');
@@ -270,6 +287,7 @@ describe('CompleteSale', () => {
       clock: { now: () => FIXED_DATE },
       idGenerator: sequentialIds(),
       eventBus,
+      authorizeSupervisor,
     });
 
     await expect(
@@ -286,5 +304,93 @@ describe('CompleteSale', () => {
     expect(customer?.currentDebtCents).toBe(0);
     expect(database.state.sales).toHaveLength(0);
     expect(database.state.inventoryMovements).toHaveLength(0);
+  });
+});
+
+describe('CompleteSale manual discounts', () => {
+  let database: InMemoryDatabase;
+  let useCase: CompleteSale;
+
+  function discountRequest(overrides: Partial<CheckoutRequest> = {}): CheckoutRequest {
+    return buildRequest({
+      lines: [{ productId: 'prod-refresco-cola-600', quantity: 1, discountCents: 100 }],
+      payments: [{ method: 'CASH', amountCents: 1_800 }],
+      cashTenderedCents: 1_800,
+      ...overrides,
+    });
+  }
+
+  beforeEach(() => {
+    database = new InMemoryDatabase(createDemoState(FIXED_DATE));
+    const clock = { now: () => FIXED_DATE };
+    const idGenerator = sequentialIds();
+    const authorizeSupervisor = new RealAuthorizeSupervisor({
+      unitOfWork: database,
+      pinHasher: new WebCryptoPinHasher(),
+      clock,
+      idGenerator,
+    });
+    useCase = new CompleteSale({
+      unitOfWork: database,
+      clock,
+      idGenerator,
+      eventBus: new InMemoryEventBus(),
+      authorizeSupervisor,
+    });
+  });
+
+  it('rechaza descuentos manuales sin autorización de supervisor', async () => {
+    await expect(useCase.execute(discountRequest())).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    });
+    expect(database.state.sales).toHaveLength(0);
+    expect(database.state.inventoryMovements).toHaveLength(0);
+  });
+
+  it('rechaza descuentos manuales autorizados por un cajero', async () => {
+    await expect(
+      useCase.execute(
+        discountRequest({ authorizerUserId: 'user-ana', authorizerPin: '1234' }),
+      ),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    expect(database.state.sales).toHaveLength(0);
+  });
+
+  it('persiste intentos fallidos de PIN sin registrar la venta', async () => {
+    await expect(
+      useCase.execute(
+        discountRequest({ authorizerUserId: 'user-sofia', authorizerPin: '0000' }),
+      ),
+    ).rejects.toMatchObject({ code: 'INVALID_PIN' });
+
+    expect(database.state.sales).toHaveLength(0);
+    expect(
+      database.state.users.find((user) => user.id === 'user-sofia')?.failedPinAttempts,
+    ).toBe(1);
+    expect(database.state.auditLogs.some((entry) => entry.action === 'AUTHORIZATION_FAILED')).toBe(
+      true,
+    );
+  });
+
+  it('aplica el descuento con PIN de supervisor y audita al autorizador', async () => {
+    const result = await useCase.execute(
+      discountRequest({ authorizerUserId: 'user-sofia', authorizerPin: '9999' }),
+    );
+
+    expect(result.sale.discountCents).toBe(100);
+    expect(result.sale.totalCents).toBe(1_800);
+    expect(result.sale.lines[0]?.discountCents).toBe(100);
+
+    const discountAudit = database.state.auditLogs.find(
+      (entry) => entry.action === 'SALE_DISCOUNT_AUTHORIZED',
+    );
+    expect(discountAudit).toMatchObject({
+      entityId: result.sale.id,
+      userId: 'user-ana',
+      authorizerUserId: 'user-sofia',
+    });
+    expect(
+      database.state.users.find((user) => user.id === 'user-sofia')?.failedPinAttempts,
+    ).toBe(0);
   });
 });

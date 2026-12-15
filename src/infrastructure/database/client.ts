@@ -1,10 +1,14 @@
 import { drizzle } from 'drizzle-orm/sqlite-proxy';
 import * as schema from './schema';
 import type { AppDatabase } from './drizzle-types';
+import {
+  TauriTransactionRunner,
+  type TransactionSessionExecutor,
+} from './transactions';
 
 export const DATABASE_URL = 'sqlite:cajati.sqlite';
 
-interface TauriQueryResult {
+export interface TauriQueryResult {
   rowsAffected: number;
   lastInsertId?: number;
 }
@@ -139,19 +143,40 @@ export function mapSelectRowsToArrays(
   return rows.map((row) => columns.map((column) => row[column] ?? null));
 }
 
-export function createDrizzleProxy(database: TauriSqlDatabase): AppDatabase {
+/**
+ * Creates the Drizzle sqlite-proxy driver.
+ *
+ * When `transactions` has an active native session, every statement (reads
+ * included) is routed to that session's single connection so the unit of work
+ * can read its own uncommitted writes. Without a session the driver falls back
+ * to the plugin commands, which is correct for single-connection drivers such
+ * as the web/Wasm build.
+ */
+export function createDrizzleProxy(
+  database: TauriSqlDatabase,
+  transactions?: TransactionSessionExecutor,
+): AppDatabase {
   return drizzle(
     async (sql, params, method) => {
-      if (method === 'run') {
+      let rows: Array<Record<string, unknown>>;
+
+      if (transactions?.activeSessionId) {
+        rows = await transactions.executeActive({ sql, params });
+      } else if (method === 'run') {
         await database.execute(sql, params);
+        rows = [];
+      } else {
+        rows = await database.select<Record<string, unknown>[]>(sql, params);
+      }
+
+      if (method === 'run') {
         return { rows: [] };
       }
 
-      const rows = await database.select<Record<string, unknown>[]>(sql, params);
       const arrays = mapSelectRowsToArrays(sql, rows);
 
       if (method === 'get') {
-        return { rows: arrays[0] as unknown as unknown[] };
+        return { rows: (arrays[0] ?? []) as unknown as unknown[] };
       }
       return { rows: arrays };
     },
@@ -159,12 +184,23 @@ export function createDrizzleProxy(database: TauriSqlDatabase): AppDatabase {
   );
 }
 
-export async function openTauriDatabase(): Promise<AppDatabase> {
+export interface NativeDatabase {
+  db: AppDatabase;
+  /**
+   * The same instance given to `createDrizzleProxy`; pass it to
+   * `DrizzleCheckoutUnitOfWork` so BEGIN/COMMIT and the statements share one
+   * native connection.
+   */
+  transactions: TauriTransactionRunner;
+}
+
+export async function openTauriDatabase(): Promise<NativeDatabase> {
   if (!isTauriRuntime()) {
     throw new Error('La base SQLite nativa solo está disponible dentro de Tauri.');
   }
 
   const { default: Database } = await import('@tauri-apps/plugin-sql');
   const database = await Database.load(DATABASE_URL);
-  return createDrizzleProxy(database);
+  const transactions = new TauriTransactionRunner();
+  return { db: createDrizzleProxy(database, transactions), transactions };
 }

@@ -1,35 +1,60 @@
 import {
   ChartColumn,
   CircleUserRound,
+  LogOut,
   Package,
   ReceiptText,
   Settings,
+  ShieldCheck,
   ShoppingCart,
   Store,
   Users,
   Wallet,
   type LucideIcon,
 } from 'lucide-react';
-import { usePosStore } from '../store/pos-store';
+import type { User, UserRole } from '../../core/domain/entities';
+
+export type ModuleId =
+  | 'pos'
+  | 'inventory'
+  | 'shifts'
+  | 'customers'
+  | 'reports'
+  | 'settings'
+  | 'users';
 
 interface NavItem {
-  id: string;
+  id: ModuleId;
   label: string;
   icon: LucideIcon;
-  active?: boolean;
+  adminOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'pos', label: 'Caja', icon: ShoppingCart, active: true },
+  { id: 'pos', label: 'Caja', icon: ShoppingCart },
   { id: 'inventory', label: 'Inventario', icon: Package },
   { id: 'shifts', label: 'Turnos', icon: Wallet },
   { id: 'customers', label: 'Clientes', icon: Users },
   { id: 'reports', label: 'Reportes', icon: ChartColumn },
   { id: 'settings', label: 'Ajustes', icon: Settings },
+  { id: 'users', label: 'Usuarios', icon: ShieldCheck, adminOnly: true },
 ];
 
-export function Sidebar() {
-  const showNotice = usePosStore((state) => state.showNotice);
+const ROLE_LABELS: Record<UserRole, string> = {
+  ADMIN: 'Administrador',
+  SUPERVISOR: 'Supervisor',
+  CASHIER: 'Cajero',
+};
+
+interface SidebarProps {
+  activeId: ModuleId;
+  user: User;
+  onNavigate: (id: ModuleId) => void;
+  onLogout: () => void;
+}
+
+export function Sidebar({ activeId, user, onNavigate, onLogout }: SidebarProps) {
+  const items = NAV_ITEMS.filter((item) => !item.adminOnly || user.role === 'ADMIN');
 
   return (
     <aside className="sticky top-0 z-30 flex w-full shrink-0 items-center gap-2 border-b border-line bg-panel/95 px-3 py-2 backdrop-blur lg:h-dvh lg:w-[92px] lg:flex-col lg:border-b-0 lg:border-r lg:px-3 lg:py-5">
@@ -50,29 +75,29 @@ export function Sidebar() {
 
       <div className="mx-2 hidden h-px w-10 bg-line lg:block" />
 
-      <nav aria-label="Módulos principales" className="no-scrollbar flex flex-1 gap-1 overflow-x-auto lg:flex-col lg:overflow-visible">
-        {NAV_ITEMS.map((item) => {
+      <nav
+        aria-label="Módulos principales"
+        className="no-scrollbar flex flex-1 gap-1 overflow-x-auto lg:flex-col lg:overflow-visible"
+      >
+        {items.map((item) => {
           const Icon = item.icon;
+          const active = activeId === item.id;
           return (
             <button
               key={item.id}
               type="button"
-              aria-current={item.active ? 'page' : undefined}
+              aria-current={active ? 'page' : undefined}
               aria-label={item.label}
               title={item.label}
-              onClick={() => {
-                if (!item.active) {
-                  showNotice(`${item.label} estará disponible en una siguiente entrega.`, 'info');
-                }
-              }}
+              onClick={() => onNavigate(item.id)}
               className={[
                 'group flex min-h-11 min-w-14 flex-col items-center justify-center gap-1 rounded-2xl px-2.5 py-2 text-[10px] font-semibold transition-colors',
-                item.active
+                active
                   ? 'bg-accent/12 text-accent'
                   : 'text-muted hover:bg-panel-soft hover:text-ink',
               ].join(' ')}
             >
-              <Icon size={20} strokeWidth={item.active ? 2.4 : 1.9} aria-hidden="true" />
+              <Icon size={20} strokeWidth={active ? 2.4 : 1.9} aria-hidden="true" />
               <span className="whitespace-nowrap">{item.label}</span>
             </button>
           );
@@ -84,19 +109,29 @@ export function Sidebar() {
           <CircleUserRound size={19} aria-hidden="true" />
         </div>
         <div className="text-center">
-          <p className="text-[10px] font-semibold text-ink">Ana L.</p>
-          <p className="mt-0.5 text-[9px] text-subtle">Cajera</p>
+          <p className="text-[10px] font-semibold text-ink">{user.name}</p>
+          <p className="mt-0.5 text-[9px] text-subtle">{ROLE_LABELS[user.role]}</p>
         </div>
-        <div className="flex items-center gap-1 rounded-full bg-accent/10 px-2 py-1 text-[9px] font-semibold text-accent">
-          <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
-          Local
-        </div>
+        <button
+          type="button"
+          onClick={onLogout}
+          aria-label="Cerrar sesión"
+          title="Cerrar sesión"
+          className="flex h-9 w-9 items-center justify-center rounded-xl border border-line bg-panel-soft text-muted transition-colors hover:border-danger/40 hover:text-danger"
+        >
+          <LogOut size={15} aria-hidden="true" />
+        </button>
       </div>
 
-      <div className="flex items-center gap-1.5 rounded-full border border-line bg-panel-soft px-2.5 py-1.5 lg:hidden">
+      <button
+        type="button"
+        onClick={onLogout}
+        aria-label="Cerrar sesión"
+        className="flex items-center gap-1.5 rounded-full border border-line bg-panel-soft px-2.5 py-1.5 text-[10px] font-semibold text-muted transition-colors hover:text-danger lg:hidden"
+      >
         <Store size={14} className="text-accent" aria-hidden="true" />
-        <span className="text-[10px] font-semibold text-muted">Local</span>
-      </div>
+        Salir
+      </button>
 
       <div className="hidden lg:block" aria-hidden="true">
         <ReceiptText size={16} className="text-line" />

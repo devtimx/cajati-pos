@@ -23,6 +23,13 @@ export const checkoutRequestSchema = z.object({
   payments: z.array(checkoutPaymentSchema).min(1).max(8),
   cashTenderedCents: z.number().int().min(0).optional(),
   notes: z.string().trim().max(500).optional(),
+  /** Required only when the ticket contains a manual discount. */
+  authorizerUserId: z.string().trim().min(1).max(64).optional(),
+  authorizerPin: z
+    .string()
+    .trim()
+    .regex(/^\d{4,6}$/)
+    .optional(),
 });
 
 export type CheckoutRequest = z.input<typeof checkoutRequestSchema>;

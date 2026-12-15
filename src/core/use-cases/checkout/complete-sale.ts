@@ -1,9 +1,10 @@
 import { calculateCart, type CartLineInput } from '../../domain/cart';
-import type { InventoryMovement, Product, Sale, SaleLine, SalePayment } from '../../domain/entities';
+import type { AuditLogEntry, InventoryMovement, Product, Sale, SaleLine, SalePayment } from '../../domain/entities';
 import { AppError } from '../../domain/errors';
 import type { EventBus } from '../../ports/events';
 import type { CheckoutRepositories, CheckoutUnitOfWork } from '../../ports/repositories';
 import type { Clock, IdGenerator } from '../../ports/system';
+import type { AuthorizeSupervisor } from '../security/authorize-supervisor';
 import {
   checkoutRequestSchema,
   type CheckoutRequest,
@@ -15,6 +16,7 @@ export interface CompleteSaleDependencies {
   clock: Clock;
   idGenerator: IdGenerator;
   eventBus: EventBus;
+  authorizeSupervisor: AuthorizeSupervisor;
 }
 
 export interface CompleteSaleResult {
@@ -36,6 +38,7 @@ export class CompleteSale {
 
   async execute(rawRequest: CheckoutRequest): Promise<CompleteSaleResult> {
     const input = checkoutRequestSchema.parse(rawRequest);
+    const authorizerUserId = await this.authorizeManualDiscount(input);
 
     const result = await this.dependencies.unitOfWork.run(async (repositories) => {
       const existing = await repositories.sales.findByIdempotencyKey(input.idempotencyKey);
@@ -52,6 +55,20 @@ export class CompleteSale {
       const sale = this.buildSale(saleId, folio, createdAt, prepared);
 
       await repositories.sales.save(sale);
+
+      if (authorizerUserId) {
+        const audit: AuditLogEntry = {
+          id: this.dependencies.idGenerator.newId(),
+          userId: input.userId,
+          authorizerUserId,
+          action: 'SALE_DISCOUNT_AUTHORIZED',
+          entityType: 'SALE',
+          entityId: sale.id,
+          detailsJson: JSON.stringify({ discountCents: sale.discountCents }),
+          createdAt,
+        };
+        await repositories.auditLogs.append(audit);
+      }
 
       const movements = this.buildInventoryMovements(sale, prepared, createdAt);
       if (movements.length > 0) {
@@ -81,6 +98,31 @@ export class CompleteSale {
     }
 
     return { sale: result.sale, replayed: result.replayed };
+  }
+
+  /**
+   * Manual discounts always require an active supervisor/admin PIN. The
+   * authorization runs in its own transaction so failed attempts persist even
+   * if the sale is later rejected.
+   */
+  private async authorizeManualDiscount(input: CheckoutRequestParsed): Promise<string | null> {
+    const hasManualDiscount = input.lines.some((line) => line.discountCents > 0);
+    if (!hasManualDiscount) {
+      return null;
+    }
+    if (!input.authorizerUserId || !input.authorizerPin) {
+      throw new AppError(
+        'PERMISSION_DENIED',
+        'Los descuentos manuales requieren autorización de un supervisor o administrador.',
+        { discountCents: input.lines.reduce((total, line) => total + line.discountCents, 0) },
+      );
+    }
+
+    const authorization = await this.dependencies.authorizeSupervisor.execute({
+      authorizerUserId: input.authorizerUserId,
+      pin: input.authorizerPin,
+    });
+    return authorization.user.id;
   }
 
   private async assertAuthorizedShift(

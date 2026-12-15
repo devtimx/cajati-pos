@@ -1,6 +1,7 @@
 # 001 — Cobro de ticket y venta (POS MVP)
 
 - **Estado:** Borrador implementado (MVP v0.1), pendiente de aprobación formal.
+- **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
 - **Módulo:** `pos` (Punto de Venta y Cobro).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 1 (RF-01.1 a RF-01.6) y §4 Modelo de Datos.
 - **Implementación:** `src/core/use-cases/checkout/complete-sale.ts`, `src/core/domain/{cart,tax,money}.ts`, `src/ui/modules/pos/PosPage.tsx`.
@@ -386,10 +387,15 @@ pruebas para integrar cambios.
 
 ## 13. Riesgos y pendientes conocidos
 
-1. **Atomicidad en Tauri SQL:** `@tauri-apps/plugin-sql` usa un pool de conexiones; un
-   `BEGIN`/`COMMIT` emitido como sentencias separadas no garantiza la misma conexión. Antes de
-   usar el adaptador Drizzle para escrituras financieras se requiere un comando Rust con una
-   conexión única o una transacción nativa del plugin.
+1. **Atomicidad en Tauri SQL (resuelta — revisión 2026-12-15):** `@tauri-apps/plugin-sql` usa un
+   pool de conexiones; un `BEGIN`/`COMMIT` emitido como sentencias separadas no garantiza la misma
+   conexión. Se agregó el puente nativo `src-tauri/src/db.rs` (`BEGIN IMMEDIATE` sobre una conexión
+   dedicada, `foreign_keys = ON`, WAL) con sesiones interactivas para las lecturas dentro de la
+   transacción, expuesto a la UI por `TauriTransactionRunner`
+   (`src/infrastructure/database/transactions.ts`) y consumido por `DrizzleCheckoutUnitOfWork`.
+   Queda pendiente: verificar la compilación nativa (`cargo check` / `npm run tauri dev`), conectar
+   la UI al adaptador (sigue con `InMemoryDatabase` y `openTauriDatabase()` sin uso) y envolver en
+   la unidad de trabajo las escrituras que hoy ocurren fuera de ella.
 2. **Unit snapshot en ticket:** `SaleLine` aún no persiste la unidad; la UI consulta el
    catálogo para mostrar `kg`/`L`. Persistirla es un cambio de esquema pendiente.
 3. **Sin impresión ESC/POS nativa:** solo `window.print()`.

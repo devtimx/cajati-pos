@@ -1,7 +1,12 @@
-import { and, asc, eq, inArray, like, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, like, lte, or, sql } from 'drizzle-orm';
 import type {
+  AuditLogEntry,
+  BusinessSettings,
+  CashMovement,
   CashShift,
+  Category,
   Customer,
+  CustomerPayment,
   InventoryMovement,
   PaymentMethod,
   Product,
@@ -10,7 +15,11 @@ import type {
   SalePayment,
   User,
 } from '../../../core/domain/entities';
+import { stockDeltaOf } from '../../../core/domain/inventory';
 import type {
+  AuditLogRepository,
+  CashMovementRepository,
+  CategoryRepository,
   CheckoutRepositories,
   CheckoutUnitOfWork,
   CustomerRepository,
@@ -18,13 +27,19 @@ import type {
   ProductRepository,
   ProductSearchQuery,
   SaleRepository,
+  SettingsRepository,
   ShiftRepository,
   UserRepository,
 } from '../../../core/ports/repositories';
 import type { AppDatabase } from '../../database/drizzle-types';
+import type { CheckoutTransactionSession } from '../../database/transactions';
 import {
+  appSettings,
+  auditLogs,
+  cashMovements,
   cashShifts,
   categories,
+  customerPayments,
   customers,
   inventoryMovements,
   products,
@@ -40,7 +55,22 @@ type SaleItemRow = typeof saleItems.$inferSelect;
 type SalePaymentRow = typeof salePayments.$inferSelect;
 type ShiftRow = typeof cashShifts.$inferSelect;
 type CustomerRow = typeof customers.$inferSelect;
+type CustomerPaymentRow = typeof customerPayments.$inferSelect;
 type UserRow = typeof users.$inferSelect;
+type CashMovementRow = typeof cashMovements.$inferSelect;
+type CategoryRow = typeof categories.$inferSelect;
+type AuditLogRow = typeof auditLogs.$inferSelect;
+type InventoryMovementRow = typeof inventoryMovements.$inferSelect;
+
+export const SETTINGS_KEY = 'business';
+
+export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
+  businessName: 'Mi negocio',
+  rfc: '',
+  address: '',
+  phone: '',
+  ticketFooter: '¡Gracias por su compra!',
+};
 
 function mapProduct(row: ProductRow, categoryName: string | null): Product {
   return {
@@ -129,7 +159,24 @@ function mapShift(row: ShiftRow): CashShift {
     openingCashCents: row.openingCashCents,
     expectedCashCents: row.expectedCashCents,
     declaredCashCents: row.declaredCashCents,
+    differenceCents: row.differenceCents,
+    notes: row.notes,
     status: row.status,
+  };
+}
+
+function mapCashMovement(row: CashMovementRow): CashMovement {
+  return {
+    id: row.id,
+    shiftId: row.shiftId,
+    userId: row.userId,
+    type: row.type,
+    amountCents: row.amountCents,
+    referenceType: row.referenceType,
+    referenceId: row.referenceId,
+    notes: row.notes,
+    createdAt: row.createdAt,
+    syncStatus: row.syncStatus,
   };
 }
 
@@ -143,7 +190,23 @@ function mapCustomer(row: CustomerRow): Customer {
     zipCode: row.zipCode,
     creditLimitCents: row.creditLimitCents,
     currentDebtCents: row.currentDebtCents,
+    active: row.active,
     createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function mapCustomerPayment(row: CustomerPaymentRow): CustomerPayment {
+  return {
+    id: row.id,
+    customerId: row.customerId,
+    userId: row.userId,
+    shiftId: row.shiftId,
+    amountCents: row.amountCents,
+    method: row.method,
+    reference: row.reference,
+    createdAt: row.createdAt,
+    syncStatus: row.syncStatus,
   };
 }
 
@@ -153,6 +216,41 @@ function mapUser(row: UserRow): User {
     name: row.name,
     role: row.role,
     active: row.active,
+    pinHash: row.pinHash,
+    failedPinAttempts: row.failedPinAttempts,
+    lockedUntil: row.lockedUntil,
+  };
+}
+
+function mapCategory(row: CategoryRow): Category {
+  return { id: row.id, name: row.name, color: row.color };
+}
+
+function mapAuditLog(row: AuditLogRow): AuditLogEntry {
+  return {
+    id: row.id,
+    userId: row.userId,
+    authorizerUserId: row.authorizerUserId,
+    action: row.action,
+    entityType: row.entityType,
+    entityId: row.entityId,
+    detailsJson: row.detailsJson,
+    createdAt: row.createdAt,
+  };
+}
+
+function mapInventoryMovement(row: InventoryMovementRow): InventoryMovement {
+  return {
+    id: row.id,
+    productId: row.productId,
+    type: row.type,
+    quantity: row.quantity,
+    unitCostCents: row.unitCostCents,
+    referenceType: row.referenceType,
+    referenceId: row.referenceId,
+    notes: row.notes,
+    createdAt: row.createdAt,
+    syncStatus: row.syncStatus,
   };
 }
 
@@ -211,6 +309,91 @@ export class DrizzleProductRepository implements ProductRepository {
       .orderBy(asc(products.name));
     return rows.map((row) => mapProduct(row.product, row.categoryName));
   }
+
+  async listAll(): Promise<Product[]> {
+    const rows = await this.db
+      .select({ product: products, categoryName: categories.name })
+      .from(products)
+      .leftJoin(categories, eq(products.categoryId, categories.id))
+      .orderBy(asc(products.name));
+    return rows.map((row) => mapProduct(row.product, row.categoryName));
+  }
+
+  async save(product: Product): Promise<void> {
+    await this.db.insert(products).values({
+      id: product.id,
+      barcode: product.barcode,
+      sku: product.sku,
+      name: product.name,
+      categoryId: product.categoryId,
+      unit: product.unit,
+      costCents: product.costCents,
+      priceCents: product.priceCents,
+      wholesalePriceCents: product.wholesalePriceCents,
+      wholesaleMinQty: product.wholesaleMinQty,
+      taxIvaBasisPoints: product.taxIvaBasisPoints,
+      taxIepsBasisPoints: product.taxIepsBasisPoints,
+      taxIepsFixedCentsPerUnit: product.taxIepsFixedCentsPerUnit,
+      pricesIncludeTax: product.pricesIncludeTax,
+      satProductKey: product.satProductKey,
+      satUnitKey: product.satUnitKey,
+      stock: product.stock,
+      minStock: product.minStock,
+      trackInventory: product.trackInventory,
+      active: product.active,
+      createdAt: product.updatedAt,
+      updatedAt: product.updatedAt,
+      syncStatus: product.syncStatus,
+    });
+  }
+
+  async update(product: Product): Promise<void> {
+    await this.db
+      .update(products)
+      .set({
+        barcode: product.barcode,
+        sku: product.sku,
+        name: product.name,
+        categoryId: product.categoryId,
+        unit: product.unit,
+        costCents: product.costCents,
+        priceCents: product.priceCents,
+        wholesalePriceCents: product.wholesalePriceCents,
+        wholesaleMinQty: product.wholesaleMinQty,
+        taxIvaBasisPoints: product.taxIvaBasisPoints,
+        taxIepsBasisPoints: product.taxIepsBasisPoints,
+        taxIepsFixedCentsPerUnit: product.taxIepsFixedCentsPerUnit,
+        pricesIncludeTax: product.pricesIncludeTax,
+        satProductKey: product.satProductKey,
+        satUnitKey: product.satUnitKey,
+        minStock: product.minStock,
+        trackInventory: product.trackInventory,
+        active: product.active,
+        updatedAt: product.updatedAt,
+        syncStatus: product.syncStatus,
+      })
+      .where(eq(products.id, product.id));
+  }
+}
+
+export class DrizzleCategoryRepository implements CategoryRepository {
+  constructor(private readonly db: AppDatabase) {}
+
+  async list(): Promise<Category[]> {
+    const rows = await this.db.select().from(categories).orderBy(asc(categories.name));
+    return rows.map(mapCategory);
+  }
+
+  async save(category: Category): Promise<void> {
+    const now = new Date();
+    await this.db.insert(categories).values({
+      id: category.id,
+      name: category.name,
+      color: category.color,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
 }
 
 export class DrizzleSaleRepository implements SaleRepository {
@@ -235,6 +418,52 @@ export class DrizzleSaleRepository implements SaleRepository {
         .orderBy(asc(salePayments.id)),
     ]);
     return mapSale(row, items, payments);
+  }
+
+  async listByShiftId(shiftId: string): Promise<Sale[]> {
+    const rows = await this.db
+      .select()
+      .from(sales)
+      .where(eq(sales.shiftId, shiftId))
+      .orderBy(asc(sales.createdAt), asc(sales.folio));
+    return this.hydrate(rows);
+  }
+
+  async listBetween(from: Date, to: Date): Promise<Sale[]> {
+    const rows = await this.db
+      .select()
+      .from(sales)
+      .where(and(gte(sales.createdAt, from), lte(sales.createdAt, to)))
+      .orderBy(asc(sales.createdAt), asc(sales.folio));
+    return this.hydrate(rows);
+  }
+
+  private async hydrate(rows: SaleRow[]): Promise<Sale[]> {
+    if (rows.length === 0) {
+      return [];
+    }
+
+    const saleIds = rows.map((row) => row.id);
+    const [items, payments] = await Promise.all([
+      this.db
+        .select()
+        .from(saleItems)
+        .where(inArray(saleItems.saleId, saleIds))
+        .orderBy(asc(saleItems.id)),
+      this.db
+        .select()
+        .from(salePayments)
+        .where(inArray(salePayments.saleId, saleIds))
+        .orderBy(asc(salePayments.id)),
+    ]);
+
+    return rows.map((row) =>
+      mapSale(
+        row,
+        items.filter((item) => item.saleId === row.id),
+        payments.filter((payment) => payment.saleId === row.id),
+      ),
+    );
   }
 
   async nextFolio(): Promise<number> {
@@ -310,6 +539,91 @@ export class DrizzleShiftRepository implements ShiftRepository {
       .limit(1);
     return row ? mapShift(row) : null;
   }
+
+  async save(shift: CashShift): Promise<void> {
+    await this.db.insert(cashShifts).values({
+      id: shift.id,
+      userId: shift.userId,
+      openedAt: shift.openedAt,
+      closedAt: shift.closedAt,
+      openingCashCents: shift.openingCashCents,
+      expectedCashCents: shift.expectedCashCents,
+      declaredCashCents: shift.declaredCashCents,
+      differenceCents: shift.differenceCents,
+      notes: shift.notes,
+      status: shift.status,
+      syncStatus: 'PENDING',
+    });
+  }
+
+  async update(shift: CashShift): Promise<void> {
+    await this.db
+      .update(cashShifts)
+      .set({
+        closedAt: shift.closedAt,
+        expectedCashCents: shift.expectedCashCents,
+        declaredCashCents: shift.declaredCashCents,
+        differenceCents: shift.differenceCents,
+        notes: shift.notes,
+        status: shift.status,
+        syncStatus: 'PENDING',
+      })
+      .where(eq(cashShifts.id, shift.id));
+  }
+}
+
+export class DrizzleCashMovementRepository implements CashMovementRepository {
+  constructor(private readonly db: AppDatabase) {}
+
+  async append(movement: CashMovement): Promise<void> {
+    await this.db.insert(cashMovements).values({
+      id: movement.id,
+      shiftId: movement.shiftId,
+      userId: movement.userId,
+      type: movement.type,
+      amountCents: movement.amountCents,
+      referenceType: movement.referenceType,
+      referenceId: movement.referenceId,
+      notes: movement.notes,
+      createdAt: movement.createdAt,
+      syncStatus: movement.syncStatus,
+    });
+  }
+
+  async listByShiftId(shiftId: string): Promise<CashMovement[]> {
+    const rows = await this.db
+      .select()
+      .from(cashMovements)
+      .where(eq(cashMovements.shiftId, shiftId))
+      .orderBy(asc(cashMovements.createdAt), asc(cashMovements.id));
+    return rows.map(mapCashMovement);
+  }
+}
+
+export class DrizzleAuditLogRepository implements AuditLogRepository {
+  constructor(private readonly db: AppDatabase) {}
+
+  async append(entry: AuditLogEntry): Promise<void> {
+    await this.db.insert(auditLogs).values({
+      id: entry.id,
+      userId: entry.userId,
+      authorizerUserId: entry.authorizerUserId,
+      action: entry.action,
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      detailsJson: entry.detailsJson,
+      createdAt: entry.createdAt,
+    });
+  }
+
+  async listRecent(limit = 50): Promise<AuditLogEntry[]> {
+    const rows = await this.db
+      .select()
+      .from(auditLogs)
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(limit);
+    return rows.map(mapAuditLog);
+  }
 }
 
 export class DrizzleCustomerRepository implements CustomerRepository {
@@ -329,6 +643,46 @@ export class DrizzleCustomerRepository implements CustomerRepository {
     return rows.map(mapCustomer);
   }
 
+  async listAll(): Promise<Customer[]> {
+    const rows = await this.db.select().from(customers).orderBy(asc(customers.name));
+    return rows.map(mapCustomer);
+  }
+
+  async save(customer: Customer): Promise<void> {
+    await this.db.insert(customers).values({
+      id: customer.id,
+      name: customer.name,
+      phone: customer.phone,
+      rfc: customer.rfc,
+      fiscalRegime: customer.fiscalRegime,
+      zipCode: customer.zipCode,
+      creditLimitCents: customer.creditLimitCents,
+      currentDebtCents: customer.currentDebtCents,
+      active: customer.active,
+      createdAt: customer.createdAt,
+      updatedAt: customer.updatedAt,
+      syncStatus: 'PENDING',
+    });
+  }
+
+  async update(customer: Customer): Promise<void> {
+    await this.db
+      .update(customers)
+      .set({
+        name: customer.name,
+        phone: customer.phone,
+        rfc: customer.rfc,
+        fiscalRegime: customer.fiscalRegime,
+        zipCode: customer.zipCode,
+        creditLimitCents: customer.creditLimitCents,
+        currentDebtCents: customer.currentDebtCents,
+        active: customer.active,
+        updatedAt: customer.updatedAt,
+        syncStatus: 'PENDING',
+      })
+      .where(eq(customers.id, customer.id));
+  }
+
   async addDebt(customerId: string, amountCents: number): Promise<void> {
     await this.db
       .update(customers)
@@ -339,6 +693,37 @@ export class DrizzleCustomerRepository implements CustomerRepository {
       })
       .where(eq(customers.id, customerId));
   }
+
+  async applyPayment(payment: CustomerPayment): Promise<void> {
+    await this.db.insert(customerPayments).values({
+      id: payment.id,
+      customerId: payment.customerId,
+      userId: payment.userId,
+      shiftId: payment.shiftId,
+      amountCents: payment.amountCents,
+      method: payment.method,
+      reference: payment.reference,
+      createdAt: payment.createdAt,
+      syncStatus: payment.syncStatus,
+    });
+    await this.db
+      .update(customers)
+      .set({
+        currentDebtCents: sql`max(0, ${customers.currentDebtCents} - ${payment.amountCents})`,
+        updatedAt: payment.createdAt,
+        syncStatus: 'PENDING',
+      })
+      .where(eq(customers.id, payment.customerId));
+  }
+
+  async listPayments(customerId: string): Promise<CustomerPayment[]> {
+    const rows = await this.db
+      .select()
+      .from(customerPayments)
+      .where(eq(customerPayments.customerId, customerId))
+      .orderBy(desc(customerPayments.createdAt));
+    return rows.map(mapCustomerPayment);
+  }
 }
 
 export class DrizzleUserRepository implements UserRepository {
@@ -347,6 +732,52 @@ export class DrizzleUserRepository implements UserRepository {
   async findById(id: string): Promise<User | null> {
     const [row] = await this.db.select().from(users).where(eq(users.id, id)).limit(1);
     return row ? mapUser(row) : null;
+  }
+
+  async findByName(name: string): Promise<User | null> {
+    const [row] = await this.db
+      .select()
+      .from(users)
+      .where(sql`lower(${users.name}) = lower(${name.trim()})`)
+      .limit(1);
+    return row ? mapUser(row) : null;
+  }
+
+  async list(): Promise<User[]> {
+    const rows = await this.db.select().from(users).orderBy(asc(users.name));
+    return rows.map(mapUser);
+  }
+
+  async save(user: User): Promise<void> {
+    const now = new Date();
+    await this.db.insert(users).values({
+      id: user.id,
+      name: user.name,
+      pinHash: user.pinHash,
+      role: user.role,
+      active: user.active,
+      failedPinAttempts: user.failedPinAttempts,
+      lockedUntil: user.lockedUntil,
+      createdAt: now,
+      updatedAt: now,
+      syncStatus: 'PENDING',
+    });
+  }
+
+  async update(user: User): Promise<void> {
+    await this.db
+      .update(users)
+      .set({
+        name: user.name,
+        pinHash: user.pinHash,
+        role: user.role,
+        active: user.active,
+        failedPinAttempts: user.failedPinAttempts,
+        lockedUntil: user.lockedUntil,
+        updatedAt: new Date(),
+        syncStatus: 'PENDING',
+      })
+      .where(eq(users.id, user.id));
   }
 }
 
@@ -368,41 +799,104 @@ export class DrizzleInventoryRepository implements InventoryRepository {
         syncStatus: movement.syncStatus,
       });
 
-      const stockDelta =
-        movement.type === 'OUT_SALE' ? sql`-${movement.quantity}` : sql`+${movement.quantity}`;
+      const delta = stockDeltaOf(movement);
       await this.db
         .update(products)
         .set({
-          stock: sql`${products.stock} ${stockDelta}`,
+          stock: sql`${products.stock} + ${delta}`,
           updatedAt: movement.createdAt,
           syncStatus: 'PENDING',
         })
         .where(eq(products.id, movement.productId));
     }
   }
+
+  async listMovements(productId?: string): Promise<InventoryMovement[]> {
+    const rows = await this.db
+      .select()
+      .from(inventoryMovements)
+      .where(productId ? eq(inventoryMovements.productId, productId) : undefined)
+      .orderBy(desc(inventoryMovements.createdAt));
+    return rows.map(mapInventoryMovement);
+  }
+}
+
+export class DrizzleSettingsRepository implements SettingsRepository {
+  constructor(private readonly db: AppDatabase) {}
+
+  async get(): Promise<BusinessSettings> {
+    const [row] = await this.db
+      .select()
+      .from(appSettings)
+      .where(eq(appSettings.key, SETTINGS_KEY))
+      .limit(1);
+    if (!row) {
+      return { ...DEFAULT_BUSINESS_SETTINGS };
+    }
+    try {
+      const parsed = JSON.parse(row.value) as Partial<BusinessSettings>;
+      return { ...DEFAULT_BUSINESS_SETTINGS, ...parsed };
+    } catch {
+      return { ...DEFAULT_BUSINESS_SETTINGS };
+    }
+  }
+
+  async save(settings: BusinessSettings): Promise<void> {
+    await this.db
+      .insert(appSettings)
+      .values({
+        key: SETTINGS_KEY,
+        value: JSON.stringify(settings),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: appSettings.key,
+        set: { value: JSON.stringify(settings), updatedAt: new Date() },
+      });
+  }
 }
 
 /**
- * Serializes checkout transactions and wraps them with BEGIN IMMEDIATE/COMMIT
- * through the proxy. The native SQLite adapter must guarantee all statements
- * run on the same connection for this unit of work to be atomic (see README).
+ * Serializes checkout transactions.
+ *
+ * With a native `CheckoutTransactionSession` (Tauri), Rust runs
+ * `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` on one checked-out connection, so the
+ * reads and writes of the callback are truly atomic. Without one, it falls
+ * back to issuing the protocol through the proxy, which is only safe for
+ * drivers that multiplex a single physical connection (web/Wasm/OPFS).
  */
 export class DrizzleCheckoutUnitOfWork implements CheckoutUnitOfWork {
   private queue: Promise<unknown> = Promise.resolve();
   readonly repositories: CheckoutRepositories;
 
-  constructor(private readonly db: AppDatabase) {
+  constructor(
+    private readonly db: AppDatabase,
+    private readonly transactions?: CheckoutTransactionSession,
+  ) {
     this.repositories = {
       products: new DrizzleProductRepository(db),
+      categories: new DrizzleCategoryRepository(db),
       sales: new DrizzleSaleRepository(db),
       shifts: new DrizzleShiftRepository(db),
       customers: new DrizzleCustomerRepository(db),
       users: new DrizzleUserRepository(db),
       inventory: new DrizzleInventoryRepository(db),
+      cashMovements: new DrizzleCashMovementRepository(db),
+      auditLogs: new DrizzleAuditLogRepository(db),
+      settings: new DrizzleSettingsRepository(db),
     };
   }
 
   run<T>(work: (repositories: CheckoutRepositories) => Promise<T>): Promise<T> {
+    if (this.transactions) {
+      return this.transactions.run(() => work(this.repositories));
+    }
+    return this.runThroughProxy(work);
+  }
+
+  private runThroughProxy<T>(
+    work: (repositories: CheckoutRepositories) => Promise<T>,
+  ): Promise<T> {
     const transaction = this.queue.then(async () => {
       await this.db.run(sql.raw('BEGIN IMMEDIATE'));
       try {

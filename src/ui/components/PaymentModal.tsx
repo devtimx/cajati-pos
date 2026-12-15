@@ -17,6 +17,7 @@ import { appContainer } from '../composition-root';
 import { centsToInput, parseMoneyInput } from '../lib/money-input';
 import { paymentMethodLabel } from '../lib/format';
 import { usePosStore } from '../store/pos-store';
+import { useSessionStore } from '../store/session-store';
 
 type NonCashMethod = Exclude<PaymentMethod, 'CASH'>;
 
@@ -34,6 +35,7 @@ const NON_CASH_METHODS = PAYMENT_METHODS.filter(
 
 interface PaymentModalProps {
   totalCents: number;
+  shiftId: string;
   onClose: () => void;
 }
 
@@ -66,7 +68,7 @@ function MethodButton({
   );
 }
 
-export function PaymentModal({ totalCents, onClose }: PaymentModalProps) {
+export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps) {
   const idempotencyKey = useRef(crypto.randomUUID()).current;
   const [method, setMethod] = useState<PaymentMethod>('CASH');
   const [split, setSplit] = useState(false);
@@ -195,7 +197,8 @@ export function PaymentModal({ totalCents, onClose }: PaymentModalProps) {
 
   const submit = async () => {
     const state = usePosStore.getState();
-    if (!canSubmit || state.cart.length === 0) {
+    const sessionUser = useSessionStore.getState().user;
+    if (!canSubmit || state.cart.length === 0 || !sessionUser) {
       return;
     }
 
@@ -204,8 +207,8 @@ export function PaymentModal({ totalCents, onClose }: PaymentModalProps) {
     try {
       const result = await appContainer.checkout.execute({
         idempotencyKey,
-        shiftId: appContainer.activeShift.id,
-        userId: appContainer.activeUser.id,
+        shiftId,
+        userId: sessionUser.id,
         customerId: requiresCustomer ? customerId : undefined,
         lines: state.cart.map((entry) => ({
           productId: entry.product.id,

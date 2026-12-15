@@ -10,6 +10,19 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     host: '127.0.0.1',
+    // SQLite Wasm's `opfs` VFS needs SharedArrayBuffer; the `opfs-wl`
+    // fallback works without these headers but keeping them lets the browser
+    // use the primary VFS.
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    },
+  },
+  optimizeDeps: {
+    exclude: ['@sqlite.org/sqlite-wasm'],
+  },
+  worker: {
+    format: 'es',
   },
   envPrefix: ['VITE_', 'TAURI_ENV_*'],
   build: {

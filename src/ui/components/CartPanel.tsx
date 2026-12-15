@@ -7,6 +7,7 @@ import { QuantityStepper } from './QuantityStepper';
 
 interface CartPanelProps {
   totals: CartTotals | null;
+  shiftOpen: boolean;
 }
 
 function SummaryRow({
@@ -36,7 +37,7 @@ function SummaryRow({
   );
 }
 
-export function CartPanel({ totals }: CartPanelProps) {
+export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
   const cart = usePosStore((state) => state.cart);
   const remove = usePosStore((state) => state.remove);
   const setQuantity = usePosStore((state) => state.setQuantity);
@@ -163,24 +164,34 @@ export function CartPanel({ totals }: CartPanelProps) {
           </p>
         </div>
 
+        {!shiftOpen && (
+          <p className="mt-3 rounded-xl border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] font-medium leading-4 text-warning">
+            Abre un turno en la sección Turnos para poder cobrar.
+          </p>
+        )}
+
         <button
           type="button"
-          disabled={!totals || totals.totalCents <= 0}
+          disabled={!totals || totals.totalCents <= 0 || !shiftOpen}
           onClick={openPayment}
           className="mt-4 flex h-14 w-full items-center justify-between gap-4 rounded-2xl bg-accent px-5 text-left font-bold text-canvas shadow-[0_16px_40px_-18px_rgba(34,197,94,0.95)] transition-[background-color,transform] hover:bg-[#34d36f] active:translate-y-px disabled:cursor-not-allowed disabled:bg-panel-soft disabled:text-subtle disabled:shadow-none"
         >
           <span className="flex items-center gap-2 text-sm">
-            <span className="rounded-lg bg-canvas/15 px-1.5 py-0.5 text-[10px] font-black">F1</span>
-            Cobrar
+            {shiftOpen && (
+              <span className="rounded-lg bg-canvas/15 px-1.5 py-0.5 text-[10px] font-black">F1</span>
+            )}
+            {shiftOpen ? 'Cobrar' : 'Turno cerrado'}
           </span>
           <span className="tabular text-lg">{formatCents(totals?.totalCents ?? 0)}</span>
         </button>
 
-        <div className="mt-3 hidden items-center justify-center gap-3 text-[10px] text-subtle sm:flex">
-          <span><kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-sans">F1</kbd> Cobrar</span>
-          <span><kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-sans">F2</kbd> Buscar</span>
-          <span><kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-sans">Esc</kbd> Cancelar</span>
-        </div>
+        {shiftOpen && (
+          <div className="mt-3 hidden items-center justify-center gap-3 text-[10px] text-subtle sm:flex">
+            <span><kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-sans">F1</kbd> Cobrar</span>
+            <span><kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-sans">F2</kbd> Buscar</span>
+            <span><kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-sans">Esc</kbd> Cancelar</span>
+          </div>
+        )}
       </footer>
     </section>
   );
