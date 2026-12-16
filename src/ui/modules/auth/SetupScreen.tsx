@@ -1,11 +1,11 @@
 import { KeyRound, LoaderCircle, ShieldCheck, Store } from 'lucide-react';
 import { useState } from 'react';
-import type { User } from '../../../core/domain/entities';
 import { isAppError } from '../../../core/domain/errors';
 import { appContainer } from '../../composition-root';
+import { toSessionUser, type SessionUser } from '../../store/session-store';
 
 interface SetupScreenProps {
-  onComplete: (user: User) => void;
+  onComplete: (user: SessionUser) => void;
 }
 
 function errorMessage(caught: unknown): string {
@@ -44,7 +44,7 @@ export function SetupScreen({ onComplete }: SetupScreenProps) {
     setError(null);
     try {
       const admin = await appContainer.createFirstAdmin.execute({ name, pin });
-      onComplete(admin);
+      onComplete(toSessionUser(admin));
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {

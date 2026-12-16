@@ -10,6 +10,7 @@ import { RestoreBackup } from '../backup/restore-backup';
 import { UpdateBusinessSettings } from './update-business-settings';
 
 const FIXED_DATE = new Date('2026-12-15T12:00:00.000Z');
+const PASSPHRASE = 'respaldo-seguro-2026';
 
 function sequentialIds() {
   let sequence = 0;
@@ -23,6 +24,15 @@ const authorizeStub = {
     throw new Error('No se esperaba autorización en esta prueba.');
   },
 } as unknown as AuthorizeSupervisor;
+
+function legacyEnvelope(state: unknown): string {
+  return JSON.stringify({
+    format: 'cajati-pos-backup',
+    version: 1,
+    exportedAt: FIXED_DATE.toISOString(),
+    state,
+  });
+}
 
 describe('business settings and backups', () => {
   let database: InMemoryDatabase;
@@ -116,25 +126,52 @@ describe('business settings and backups', () => {
   });
 
   describe('backups', () => {
-    it('solo un administrador puede crear un respaldo y se registra en auditoría', async () => {
+    it('solo un administrador puede crear un respaldo cifrado y se audita sin la contraseña', async () => {
       await expect(
-        createBackup.execute({ actorUserId: 'user-sofia' }),
+        createBackup.execute({ actorUserId: 'user-sofia', passphrase: PASSPHRASE }),
       ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
 
-      const file = await createBackup.execute({ actorUserId: 'user-admin' });
+      const file = await createBackup.execute({
+        actorUserId: 'user-admin',
+        passphrase: PASSPHRASE,
+      });
 
       expect(file.fileName).toBe('cajati-pos-2026-12-15-12-00-00.json');
       expect(file.mimeType).toBe('application/json');
-      const parsed = JSON.parse(file.content) as { format: string; version: number };
+      expect(file.content).not.toContain(PASSPHRASE);
+      expect(file.content).not.toContain('Abarrotes La Esquina');
+      expect(file.content).not.toContain('prod-refresco-cola-600');
+      const parsed = JSON.parse(file.content) as {
+        format: string;
+        version: number;
+        encrypted: { cipher: string; kdf: string };
+      };
       expect(parsed.format).toBe('cajati-pos-backup');
-      expect(parsed.version).toBe(1);
+      expect(parsed.version).toBe(2);
+      expect(parsed.encrypted).toMatchObject({
+        cipher: 'AES-256-GCM',
+        kdf: 'PBKDF2-HMAC-SHA256',
+      });
 
       const audit = database.state.auditLogs.at(-1);
       expect(audit?.action).toBe('BACKUP_CREATE');
       expect(audit?.detailsJson).toContain('cajati-pos-2026-12-15-12-00-00.json');
+      expect(audit?.detailsJson).not.toContain(PASSPHRASE);
     });
 
-    it('restaura el estado completo reviviendo fechas y registrando auditoría', async () => {
+    it('rechaza contraseñas ausentes o demasiado cortas al crear', async () => {
+      await expect(
+        createBackup.execute({ actorUserId: 'user-admin' } as never),
+      ).rejects.toThrow();
+      await expect(
+        createBackup.execute({ actorUserId: 'user-admin', passphrase: 'corta' }),
+      ).rejects.toThrow();
+      expect(database.state.auditLogs.some((entry) => entry.action === 'BACKUP_CREATE')).toBe(
+        false,
+      );
+    });
+
+    it('restaura el estado cifrado reviviendo fechas y registrando auditoría', async () => {
       await checkout.execute({
         idempotencyKey: 'backup-sale-0001',
         shiftId: 'shift-ana-001',
@@ -143,7 +180,7 @@ describe('business settings and backups', () => {
         payments: [{ method: 'CASH', amountCents: 1_900 }],
         cashTenderedCents: 2_000,
       });
-      const file = await backupService.create();
+      const file = await backupService.create(PASSPHRASE);
       const backupSalesCount = database.state.sales.length;
 
       // Mutate after the backup: new product, settings and sales count differ.
@@ -160,6 +197,7 @@ describe('business settings and backups', () => {
         actorUserId: 'user-admin',
         fileName: file.fileName,
         content: file.content,
+        passphrase: PASSPHRASE,
       });
 
       expect(result.restoredAt).toEqual(FIXED_DATE);
@@ -169,7 +207,77 @@ describe('business settings and backups', () => {
       expect(database.state.settings.businessName).toBe('Abarrotes La Esquina');
       expect(database.state.products[0]?.updatedAt).toBeInstanceOf(Date);
       expect(database.state.sales[0]?.createdAt).toBeInstanceOf(Date);
-      expect(database.state.auditLogs.at(-1)?.action).toBe('BACKUP_RESTORE');
+      const audit = database.state.auditLogs.at(-1);
+      expect(audit?.action).toBe('BACKUP_RESTORE');
+      expect(audit?.detailsJson).not.toContain(PASSPHRASE);
+    });
+
+    it('rechaza contraseña incorrecta, ausente o respaldo alterado sin cambiar el estado', async () => {
+      const file = await backupService.create(PASSPHRASE);
+      const before = structuredClone(database.state);
+      const envelope = JSON.parse(file.content) as {
+        exportedAt: string;
+        encrypted: { ciphertext: string };
+      };
+      const ciphertext = envelope.encrypted.ciphertext;
+      const middle = Math.floor(ciphertext.length / 2);
+      const replacement = ciphertext[middle] === 'A' ? 'B' : 'A';
+      const tamperedCiphertext = `${ciphertext.slice(0, middle)}${replacement}${ciphertext.slice(middle + 1)}`;
+
+      const cases: Array<{ content: string; passphrase?: string; code: string }> = [
+        { content: file.content, passphrase: undefined, code: 'BACKUP_PASSPHRASE_REQUIRED' },
+        { content: file.content, passphrase: 'otra-clave-2026', code: 'INVALID_BACKUP_PASSPHRASE' },
+        {
+          content: JSON.stringify({
+            ...envelope,
+            encrypted: { ...envelope.encrypted, ciphertext: tamperedCiphertext },
+          }),
+          passphrase: PASSPHRASE,
+          code: 'INVALID_BACKUP_PASSPHRASE',
+        },
+        {
+          content: JSON.stringify({ ...envelope, exportedAt: '2026-12-15T12:00:01.000Z' }),
+          passphrase: PASSPHRASE,
+          code: 'INVALID_BACKUP_PASSPHRASE',
+        },
+      ];
+
+      for (const testCase of cases) {
+        await expect(
+          restoreBackup.execute({
+            actorUserId: 'user-admin',
+            fileName: file.fileName,
+            content: testCase.content,
+            ...(testCase.passphrase ? { passphrase: testCase.passphrase } : {}),
+          }),
+        ).rejects.toMatchObject({ code: testCase.code });
+      }
+
+      expect(database.state.products).toEqual(before.products);
+      expect(database.state.sales).toEqual(before.sales);
+      expect(database.state.settings).toEqual(before.settings);
+    });
+
+    it('acepta respaldos antiguos v1 sin cifrar para no romper restauraciones previas', async () => {
+      const legacyState = structuredClone(database.state);
+      legacyState.products.push({
+        ...legacyState.products[0]!,
+        id: 'prod-legacy-restaurado',
+        sku: 'LEGACY-001',
+        name: 'Producto legacy',
+      });
+      database.state.settings.businessName = 'Nombre modificado';
+
+      const result = await restoreBackup.execute({
+        actorUserId: 'user-admin',
+        fileName: 'respaldo-v1.json',
+        content: legacyEnvelope(legacyState),
+      });
+
+      expect(result.summary).toContain('13 productos');
+      expect(database.state.products.some((p) => p.id === 'prod-legacy-restaurado')).toBe(true);
+      expect(database.state.settings.businessName).toBe('Abarrotes La Esquina');
+      expect(database.state.products[0]?.updatedAt).toBeInstanceOf(Date);
     });
 
     it('rechaza respaldos inválidos sin modificar el estado actual', async () => {
@@ -195,11 +303,20 @@ describe('business settings and backups', () => {
         restoreBackup.execute({
           actorUserId: 'user-admin',
           fileName: 'incompleto.json',
-          content: JSON.stringify({
-            format: 'cajati-pos-backup',
-            version: 1,
-            state: { users: [], products: [] },
-          }),
+          content: legacyEnvelope({ users: [], products: [] }),
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_BACKUP' });
+
+      const sinAdministrador = structuredClone(database.state);
+      sinAdministrador.users = sinAdministrador.users.map((user) => ({
+        ...user,
+        active: false,
+      }));
+      await expect(
+        restoreBackup.execute({
+          actorUserId: 'user-admin',
+          fileName: 'sin-admin.json',
+          content: legacyEnvelope(sinAdministrador),
         }),
       ).rejects.toMatchObject({ code: 'INVALID_BACKUP' });
 
@@ -207,14 +324,69 @@ describe('business settings and backups', () => {
       expect(database.state.settings).toEqual(before.settings);
     });
 
+    it('rechaza respaldos con entidades, fechas o importes invalidos sin cambiar el estado', async () => {
+      const before = structuredClone(database.state);
+      const baseState = structuredClone(database.state) as unknown as Record<string, unknown>;
+
+      const invalidPayloads: unknown[] = [
+        (() => {
+          const state = structuredClone(baseState) as unknown as typeof database.state;
+          state.products[0]!.costCents = -1;
+          return state;
+        })(),
+        (() => {
+          const state = structuredClone(baseState) as unknown as typeof database.state;
+          state.customers[0]!.creditLimitCents = 10.5;
+          return state;
+        })(),
+        (() => {
+          const state = structuredClone(baseState) as unknown as typeof database.state;
+          state.users[0]!.role = 'AUDITOR' as never;
+          return state;
+        })(),
+        (() => {
+          const state = structuredClone(baseState) as unknown as typeof database.state;
+          (state.shifts[0] as { openedAt: unknown }).openedAt = 'no-es-fecha';
+          return state;
+        })(),
+        (() => {
+          const state = structuredClone(baseState) as unknown as typeof database.state;
+          state.products[0] = { ...state.products[0]!, id: '' };
+          return state;
+        })(),
+        (() => {
+          const state = structuredClone(baseState) as unknown as typeof database.state;
+          state.products = 'no-es-arreglo' as never;
+          return state;
+        })(),
+      ];
+
+      for (const state of invalidPayloads) {
+        await expect(
+          restoreBackup.execute({
+            actorUserId: 'user-admin',
+            fileName: 'invalido.json',
+            content: legacyEnvelope(state),
+          }),
+        ).rejects.toMatchObject({ code: 'INVALID_BACKUP' });
+      }
+
+      expect(database.state.products).toEqual(before.products);
+      expect(database.state.customers).toEqual(before.customers);
+      expect(database.state.users).toEqual(before.users);
+      expect(database.state.sales).toEqual(before.sales);
+      expect(database.state.settings).toEqual(before.settings);
+    });
+
     it('valida permisos y tamaño del respaldo antes de reemplazar datos', async () => {
-      const file = await backupService.create();
+      const file = await backupService.create(PASSPHRASE);
 
       await expect(
         restoreBackup.execute({
           actorUserId: 'user-ana',
           fileName: file.fileName,
           content: file.content,
+          passphrase: PASSPHRASE,
         }),
       ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
 

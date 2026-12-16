@@ -12,7 +12,8 @@ import {
   Wallet,
   type LucideIcon,
 } from 'lucide-react';
-import type { User, UserRole } from '../../core/domain/entities';
+import type { UserRole } from '../../core/domain/entities';
+import type { SessionUser } from '../store/session-store';
 
 export type ModuleId =
   | 'pos'
@@ -48,7 +49,7 @@ const ROLE_LABELS: Record<UserRole, string> = {
 
 interface SidebarProps {
   activeId: ModuleId;
-  user: User;
+  user: SessionUser;
   onNavigate: (id: ModuleId) => void;
   onLogout: () => void;
 }

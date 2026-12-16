@@ -1,7 +1,9 @@
-import { NotebookPen, ReceiptText, Trash2 } from 'lucide-react';
+import { Check, NotebookPen, Percent, ReceiptText, Trash2 } from 'lucide-react';
+import { useState } from 'react';
 import type { CartTotals } from '../../core/domain/cart';
 import { formatCents } from '../../core/domain/money';
 import { formatQuantity, unitLabel } from '../lib/format';
+import { centsToInput, parseMoneyInput } from '../lib/money-input';
 import { usePosStore } from '../store/pos-store';
 import { QuantityStepper } from './QuantityStepper';
 
@@ -43,8 +45,35 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
   const setQuantity = usePosStore((state) => state.setQuantity);
   const openPayment = usePosStore((state) => state.openPayment);
   const clearCart = usePosStore((state) => state.clearCart);
+  const setLineDiscount = usePosStore((state) => state.setLineDiscount);
+  const showNotice = usePosStore((state) => state.showNotice);
+  const [editingDiscountId, setEditingDiscountId] = useState<string | null>(null);
+  const [discountInput, setDiscountInput] = useState('');
 
   const itemCount = totals?.itemCount ?? 0;
+
+  const startDiscountEdit = (productId: string, currentDiscountCents: number) => {
+    setEditingDiscountId(productId);
+    setDiscountInput(centsToInput(currentDiscountCents));
+  };
+
+  const applyDiscount = (productId: string, maxDiscountCents: number) => {
+    const parsed = parseMoneyInput(discountInput);
+    if (parsed === null) {
+      showNotice('Ingresa un descuento válido en pesos.', 'error');
+      return;
+    }
+    if (parsed > maxDiscountCents) {
+      showNotice(
+        `El descuento no puede exceder el importe de la línea (${formatCents(maxDiscountCents)}).`,
+        'error',
+      );
+      return;
+    }
+    setLineDiscount(productId, parsed);
+    setEditingDiscountId(null);
+    setDiscountInput('');
+  };
 
   return (
     <section
@@ -106,6 +135,12 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
                         <span className="mx-1.5 text-line">×</span>
                         {formatQuantity(line.quantity)} {unitLabel(entry.product.unit)}
                       </p>
+                      {line.discountCents > 0 && (
+                        <p className="mt-1 inline-flex items-center gap-1 rounded-full border border-warning/30 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning">
+                          <Percent size={11} aria-hidden="true" />
+                          Descuento manual − {formatCents(line.discountCents)}
+                        </p>
+                      )}
                       {(line.iepsCents > 0 || line.ivaExempt) && (
                         <p className="mt-1 text-[10px] text-subtle">
                           {line.iepsCents > 0
@@ -134,10 +169,74 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
                       label={line.productName}
                       onChange={(quantity) => setQuantity(line.productId, quantity)}
                     />
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-subtle">
-                      {formatQuantity(line.quantity)} {unitLabel(entry.product.unit)}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-medium uppercase tracking-wide text-subtle">
+                        {formatQuantity(line.quantity)} {unitLabel(entry.product.unit)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => startDiscountEdit(line.productId, line.discountCents)}
+                        aria-label={`Aplicar descuento manual a ${line.productName}`}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-line px-2 py-1 text-[10px] font-semibold text-muted transition-colors hover:border-warning/40 hover:bg-warning/10 hover:text-warning"
+                      >
+                        <Percent size={12} aria-hidden="true" />
+                        Descuento
+                      </button>
+                    </div>
                   </div>
+                  {editingDiscountId === line.productId && (
+                    <div className="mt-2 flex flex-wrap items-end gap-2 rounded-xl border border-warning/30 bg-warning/5 p-2.5">
+                      <label className="min-w-28 flex-1">
+                        <span className="block text-[10px] font-bold uppercase tracking-[0.1em] text-warning">
+                          Descuento en pesos (máx. {formatCents(line.grossCents)})
+                        </span>
+                        <div className="relative mt-1">
+                          <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-muted">
+                            $
+                          </span>
+                          <input
+                            value={discountInput}
+                            onChange={(event) => setDiscountInput(event.target.value)}
+                            inputMode="decimal"
+                            autoFocus
+                            aria-label={`Descuento para ${line.productName}`}
+                            className="tabular h-9 w-full rounded-lg border border-line bg-canvas pl-7 pr-2 text-right text-sm font-bold text-ink outline-none focus:border-warning/60"
+                          />
+                        </div>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => applyDiscount(line.productId, line.grossCents)}
+                        className="inline-flex h-9 items-center gap-1 rounded-lg bg-warning px-3 text-[11px] font-bold text-canvas transition-opacity hover:opacity-90"
+                      >
+                        <Check size={13} aria-hidden="true" />
+                        Aplicar
+                      </button>
+                      {line.discountCents > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLineDiscount(line.productId, 0);
+                            setEditingDiscountId(null);
+                            setDiscountInput('');
+                          }}
+                          className="h-9 rounded-lg border border-line bg-panel px-2.5 text-[11px] font-semibold text-muted transition-colors hover:bg-panel-soft hover:text-ink"
+                        >
+                          Quitar
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingDiscountId(null);
+                          setDiscountInput('');
+                        }}
+                        className="h-9 rounded-lg px-2 text-[11px] font-semibold text-muted transition-colors hover:bg-panel-soft hover:text-ink"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  )}
                 </li>
               );
             })}

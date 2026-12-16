@@ -1,11 +1,11 @@
 /**
  * Native transaction adapter for the Tauri (Desktop/Mobile) SQLite build.
  *
- * `tauri-plugin-sql` executes each IPC call against a connection pool, so the
- * `BEGIN IMMEDIATE; ...; COMMIT` sequence issued by the Drizzle proxy cannot
- * guarantee one physical connection. The Rust commands in
- * `src-tauri/src/db.rs` keep a connection checked out for the whole unit of
- * work; this module routes Drizzle statements through it.
+ * `tauri-plugin-sql` used to execute each IPC call against a separate
+ * connection pool, so a `BEGIN IMMEDIATE; ...; COMMIT` sequence issued by the
+ * Drizzle proxy could not guarantee one physical connection. The Rust commands
+ * in `src-tauri/src/db.rs` now own the only pool and keep a connection checked
+ * out for the whole unit of work; this module routes Drizzle statements it.
  *
  * The web/Wasm path keeps using the legacy proxy sequence because OPFS/Wasm
  * databases are single-connection per instance.

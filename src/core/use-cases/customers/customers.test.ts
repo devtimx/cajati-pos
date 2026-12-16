@@ -216,7 +216,7 @@ describe('customers and store credit (fiado)', () => {
       expect(summary.depositsCents).toBe(1_000);
       expect(database.state.auditLogs.at(-1)?.action).toBe('CUSTOMER_PAYMENT');
 
-      const history = await listPayments.execute({ customerId: CUSTOMER_ID });
+      const history = await listPayments.execute({ actorUserId: 'user-ana', customerId: CUSTOMER_ID });
       expect(history).toHaveLength(1);
       expect(history[0]?.id).toBe(payment.id);
     });
@@ -315,7 +315,7 @@ describe('customers and store credit (fiado)', () => {
       });
       expect(database.state.customers[0]?.currentDebtCents).toBe(0);
 
-      const history = await listPayments.execute({ customerId: CUSTOMER_ID });
+      const history = await listPayments.execute({ actorUserId: 'user-ana', customerId: CUSTOMER_ID });
       expect(history.map((payment) => payment.method)).toEqual(['CARD', 'TRANSFER']);
     });
 
@@ -370,9 +370,41 @@ describe('customers and store credit (fiado)', () => {
         shiftId: SHIFT_ID,
       });
 
-      const history = await listPayments.execute({ customerId: CUSTOMER_ID });
+      const history = await listPayments.execute({ actorUserId: 'user-ana', customerId: CUSTOMER_ID });
       expect(history).toHaveLength(2);
       expect(history.map((payment) => payment.amountCents)).toEqual([300, 200]);
+    });
+
+    it('autoriza el historial a cualquier rol activo y rechaza actores inválidos', async () => {
+      await createDebt(1_900);
+
+      await expect(
+        listPayments.execute({ actorUserId: 'user-sofia', customerId: CUSTOMER_ID }),
+      ).resolves.toEqual([]);
+      await expect(
+        listPayments.execute({ actorUserId: 'user-admin', customerId: CUSTOMER_ID }),
+      ).resolves.toEqual([]);
+
+      await expect(
+        listPayments.execute({ actorUserId: 'user-inexistente', customerId: CUSTOMER_ID }),
+      ).rejects.toMatchObject({ code: 'USER_NOT_FOUND' });
+
+      const ana = database.state.users.find((user) => user.id === 'user-ana')!;
+      ana.active = false;
+      await expect(
+        listPayments.execute({ actorUserId: 'user-ana', customerId: CUSTOMER_ID }),
+      ).rejects.toMatchObject({ code: 'USER_INACTIVE' });
+
+      const reactivated = database.state.users.find((user) => user.id === 'user-ana')!;
+      reactivated.active = true;
+      reactivated.role = 'AUDITOR' as never;
+      await expect(
+        listPayments.execute({ actorUserId: 'user-ana', customerId: CUSTOMER_ID }),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+
+      await expect(
+        listPayments.execute({ actorUserId: '   ', customerId: CUSTOMER_ID }),
+      ).rejects.toThrow();
     });
   });
 });

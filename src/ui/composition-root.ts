@@ -36,7 +36,9 @@ import {
 } from '../infrastructure/repositories/drizzle/drizzle-repositories';
 import { createDemoState } from '../infrastructure/database/demo-seed';
 import { InMemoryBackupService } from '../infrastructure/backup/in-memory-backup-service';
+import { TauriBackupService } from '../infrastructure/backup/tauri-backup-service';
 import { UnavailableBackupService } from '../infrastructure/backup/unavailable-backup-service';
+import { WebBackupService } from '../infrastructure/backup/web-backup-service';
 import { InMemoryDatabase } from '../infrastructure/repositories/in-memory/in-memory-database';
 import { WebCryptoPinHasher } from '../infrastructure/security/webcrypto-pin-hasher';
 import { SystemClock, UuidV7Generator } from '../infrastructure/system/system-clock';
@@ -253,8 +255,8 @@ async function resolveBackend(forceMemory: boolean): Promise<ContainerBackend> {
       notice: null,
       unitOfWork,
       repositories: unitOfWork.repositories,
-      backupService: new UnavailableBackupService(),
-      backupAvailable: false,
+      backupService: new TauriBackupService(),
+      backupAvailable: true,
     };
   }
 
@@ -277,8 +279,12 @@ async function resolveBackend(forceMemory: boolean): Promise<ContainerBackend> {
       : 'El navegador no permite OPFS; se usó SQLite en memoria y los datos no se conservarán.',
     unitOfWork,
     repositories: unitOfWork.repositories,
-    backupService: new UnavailableBackupService(),
-    backupAvailable: false,
+    backupService: web.persistent
+      ? new WebBackupService(web.client)
+      : new UnavailableBackupService(
+          'El navegador no permite OPFS; el respaldo verificado no está disponible en modo memoria.',
+        ),
+    backupAvailable: web.persistent,
   };
 }
 

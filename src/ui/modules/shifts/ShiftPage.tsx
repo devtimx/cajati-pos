@@ -173,6 +173,7 @@ export function ShiftPage({ onGoToPos }: ShiftPageProps) {
         openingCashCents,
       });
       setActiveShift(shift);
+      resetShiftSummary();
       setSummary(null);
       setOpeningInput('');
       showNotice('Turno abierto. Ya puedes cobrar en Caja.', 'success');

@@ -1,9 +1,9 @@
 /**
  * Pure migration planning for the browser (Wasm/OPFS) database.
  *
- * `tauri-plugin-sql` owns migrations on Desktop/Mobile. The web build has no
- * plugin, so it runs the same generated SQL once and records the applied
- * version in `PRAGMA user_version`.
+ * The Rust native bridge owns migrations on Desktop/Mobile. The web build has
+ * no native runtime, so it runs the same generated SQL once and records the
+ * applied version in `PRAGMA user_version`.
  */
 
 export interface SqlMigration {

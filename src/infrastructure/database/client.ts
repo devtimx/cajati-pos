@@ -3,6 +3,7 @@ import * as schema from './schema';
 import type { AppDatabase } from './drizzle-types';
 import {
   TauriTransactionRunner,
+  type TransactionInvoker,
   type TransactionSessionExecutor,
 } from './transactions';
 
@@ -194,13 +195,35 @@ export interface NativeDatabase {
   transactions: TauriTransactionRunner;
 }
 
+/**
+ * Adapts the native Rust `execute_statement` command to the same surface as
+ * the web worker client. The Rust bridge runs migrations and owns the only
+ * SQLite pool; all application reads and writes use it.
+ */
+export function createTauriCommandDatabase(invoker: TransactionInvoker): TauriSqlDatabase {
+  return {
+    select<T>(query: string, bindValues: unknown[] = []): Promise<T> {
+      return invoker.invoke<T>('execute_statement', { sql: query, params: bindValues });
+    },
+    async execute(query: string, bindValues: unknown[] = []): Promise<TauriQueryResult> {
+      await invoker.invoke<unknown>('execute_statement', { sql: query, params: bindValues });
+      return { rowsAffected: 0 };
+    },
+  };
+}
+
 export async function openTauriDatabase(): Promise<NativeDatabase> {
   if (!isTauriRuntime()) {
     throw new Error('La base SQLite nativa solo está disponible dentro de Tauri.');
   }
 
-  const { default: Database } = await import('@tauri-apps/plugin-sql');
-  const database = await Database.load(DATABASE_URL);
-  const transactions = new TauriTransactionRunner();
+  const invoker: TransactionInvoker = {
+    async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return invoke<T>(command, args);
+    },
+  };
+  const transactions = new TauriTransactionRunner(invoker);
+  const database = createTauriCommandDatabase(invoker);
   return { db: createDrizzleProxy(database, transactions), transactions };
 }

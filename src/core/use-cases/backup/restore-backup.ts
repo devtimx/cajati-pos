@@ -26,7 +26,11 @@ export class RestoreBackup {
       });
     });
 
-    const result = await this.dependencies.backupService.restore(input.fileName, input.content);
+    const result = await this.dependencies.backupService.restore(
+      input.fileName,
+      input.content,
+      input.passphrase,
+    );
 
     await this.dependencies.unitOfWork.run(async (repositories) => {
       const actor = await repositories.users.findById(input.actorUserId);

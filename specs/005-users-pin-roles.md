@@ -2,6 +2,10 @@
 
 - **Estado:** Implementado (MVP v0.2), pendiente de aprobación formal.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
+- **Revisión:** 2026-12-16 — nota de estado: persistencia SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de cierre de riesgos: sesión de UI sanitizada (`SessionUser` sin `pinHash`) y refrescada tras restaurar respaldo; `ListCustomerPayments` exige actor activo y `CompleteSale` rechaza crédito a cliente inactivo; respaldo SQLite verificado también en web OPFS y demo validado con Zod completo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de smoke real: verificado en navegador Chromium con SQLite Wasm y OPFS que la sesión sanitizada se mantiene tras recargar y que, tras restaurar respaldo, se relee el actor y se recalcula el turno activo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `users` / seguridad transversal (Usuarios, Roles y Seguridad Local).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 5 (RF-05.1, RF-05.2) y §7 (seguridad local).
 - **Depende de:** todos los módulos; provee identidad, roles, hash de PIN y autorización de
@@ -224,7 +228,7 @@ base.
 | Escritura de productos/Kardex/CSV | `ADMIN` | Ver `specs/003-inventory.md` |
 | Escritura de clientes | `ADMIN`, `SUPERVISOR` | Ver `specs/004-customers-credit.md` |
 | `RegisterCustomerPayment` | Cualquier usuario activo | Efectivo exige turno `OPEN` propio |
-| `ListCustomerPayments` | Sin validación de actor | Ver riesgos en `specs/004-customers-credit.md` |
+| `ListCustomerPayments` | Cualquier rol activo (`ALL_ROLES`) | Exige `actorUserId`; usuario activo según `specs/004-customers-credit.md` |
 | `GetSalesReport` | `ADMIN`, `SUPERVISOR` | Ver `specs/006-reports-settings-backup.md` |
 | Configuración, respaldos | `ADMIN` | Ver `specs/006-reports-settings-backup.md` |
 
@@ -314,8 +318,9 @@ sesión de UI no es fuente de verdad de permisos.
 1. Al abrir la app sin sesión, `LoginScreen` lista usuarios activos (nombre, rol).
 2. El usuario se selecciona, captura PIN y envía; `AuthenticateUser` valida formato, estado,
    bloqueo y hash.
-3. Si es correcto, la UI guarda la sesión, navega a **Caja** y consulta el turno abierto del
-   usuario. Si falla, muestra el error (PIN incorrecto, bloqueo con tiempo restante o usuario
+3. Si es correcto, la UI guarda la sesión sanitizada (`toSessionUser`: `id`, `name`, `role`,
+   `active`, sin `pinHash` ni estado de bloqueo), navega a **Caja** y consulta el turno abierto
+   del usuario. Si falla, muestra el error (PIN incorrecto, bloqueo con tiempo restante o usuario
    inactivo) y limpia el PIN.
 4. Al cerrar sesión, se destruye la sesión local y el carrito; los datos en memoria permanecen
    para el siguiente usuario.
@@ -534,10 +539,16 @@ con `ZodError` antes de abrir la unidad de trabajo.
   sin uso.
 - `audit_logs` es solo inserción; los intentos fallidos y autorizaciones se confirman en su propia
   unidad de trabajo para sobrevivir al rechazo de la operación que los motivó.
-- En memoria la unidad de trabajo serializa operaciones y revierte por snapshot; la UI demo usa
-  `InMemoryDatabase` y los usuarios/PIN/bloqueos se reinician al recargar. Los adaptadores Drizzle
-  implementan los contratos y usan la sesión transaccional nativa de `specs/001-pos-checkout.md`;
-  falta verificar la compilación nativa en este entorno.
+- En memoria la unidad de trabajo serializa operaciones y revierte por snapshot; con `?demo=1` los
+  usuarios/PIN/bloqueos se reinician al recargar. Los adaptadores Drizzle implementan los contratos
+  y usan la sesión transaccional nativa de `specs/001-pos-checkout.md`; falta verificar la
+  compilación nativa en este entorno.
+- Actualización 2026-12-16: `CreateFirstAdmin` (`src/core/use-cases/users/create-first-admin.ts`)
+  permite crear el primer administrador solo cuando no existe ningún usuario, con guardia dentro
+  de la unidad de trabajo, hash PBKDF2 y auditoría `USER_CREATE` (`bootstrap: true`); la UI muestra
+  `SetupScreen` antes del login si `setupRequired`. En modos persistentes la UI usa SQLite Wasm/OPFS
+  (web) o SQLite nativo (Tauri), conservando usuarios, hashes y bloqueos al recargar; los fallos
+  de backend no caen a memoria.
 
 ---
 
@@ -559,8 +570,13 @@ con `ZodError` antes de abrir la unidad de trabajo.
   manual: rechazo sin autorización, rechazo con cajero, persistencia de intentos fallidos y venta
   autorizada con auditoría) y en `src/core/use-cases/shifts/shifts.test.ts` (retiros/gastos con
   PIN de supervisor y depósitos sin autorización).
-- Suite completa: **95 pruebas en verde** en 10 archivos (`npm test`), `npx tsc --noEmit` y
-  `npm run build` limpios.
+- Suite completa (actualización 2026-12-16): **148 pruebas en verde** en 20 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit` y `npm run build`
+  limpios.
+- `src/ui/store/session-store.test.ts` (3 pruebas): `toSessionUser` elimina `pinHash` y campos de
+  bloqueo, `setUser` sanitiza aunque reciba campos extra y `signOut`/`setUser` limpian el turno;
+  ampliaciones en `customers.test.ts` para autorización de historial y `complete-sale.test.ts`
+  para crédito con cliente inactivo.
 
 ---
 
@@ -570,14 +586,19 @@ con `ZodError` antes de abrir la unidad de trabajo.
    columna `password_hash` existe pero no hay flujo, caso de uso ni UI de contraseña.
 2. **PIN de baja entropía (4–6 dígitos).** La defensa depende del bloqueo temporal y de PBKDF2;
    no hay política de PIN no trivial, cambio obligatorio ni autoservicio de cambio.
-3. **Sesión de UI potencialmente obsoleta.** `App` guarda el usuario autenticado como snapshot;
-   si un administrador cambia el rol o desactiva a otro usuario mientras tiene sesión abierta, la
-   UI puede seguir mostrando módulos hasta que el siguiente caso de uso consulte la base y falle
-   con `USER_INACTIVE`/`PERMISSION_DENIED`. No hay notificación push ni cierre forzado de UI; al
-   recargar se pierde la sesión (demo en memoria).
-4. **El hash de PIN viaja al estado de UI.** `AuthenticateUser` devuelve la entidad `User`
-   completa (incluido `pinHash`) y `App` la guarda en `useSessionStore`. El hash no se registra
-   en logs ni auditoría, pero convendría devolver una vista sanitizada en una tarea futura.
+3. **Sesión de UI acotada (actualización 2026-12-16).** `useSessionStore` guarda solo
+   `SessionUser` (`id`, `name`, `role`, `active`) y lo refresca al iniciar sesión o tras restaurar
+   un respaldo (`SettingsPage` relee actor/rol y recalcula turno abierto). Si otro administrador
+   cambia el rol o desactiva a un usuario con sesión abierta, la UI puede seguir mostrando módulos
+   hasta que el siguiente caso de uso consulte la base y falle con
+   `USER_INACTIVE`/`PERMISSION_DENIED`. No hay notificación push ni cierre forzado de UI; la
+   sesión de UI no se persiste al recargar (y con `?demo=1` o fallback sin OPFS además se pierden
+   los datos).
+4. **Hash de PIN fuera del estado de UI (resuelto 2026-12-16).** `AuthenticateUser` y
+   `CreateFirstAdmin` conservan el contrato de dominio (`User`), pero `LoginScreen`,
+   `SetupScreen`, `App` y `SettingsPage` mapean con `toSessionUser` antes de guardar; el store
+   vuelve a sanitizar en `setUser`. `pinHash`, intentos fallidos y bloqueo no llegan al estado de
+   sesión de UI.
 5. **Directorio de usuarios visible antes de autenticar.** `ListLoginUsers` expone nombres y roles
    de usuarios activos; es intencional para el login local, pero debe considerarse en despliegues
    compartidos.
@@ -586,8 +607,10 @@ con `ZodError` antes de abrir la unidad de trabajo.
    cobro.
 7. **Cancelación de ventas no implementada.** No existe caso de uso de cancelación/anulación, por
    lo que el permiso de Supervisor para cancelar ventas/ítems del SDD no está cubierto.
-8. **Atomicidad SQLite nativa sin verificar para PIN y bloqueos.** Los adaptadores Drizzle usan la
-   sesión transaccional nativa de `specs/001-pos-checkout.md`, pero falta validar `cargo
-   check`/`npm run tauri dev`; la UI demo pierde usuarios, PIN y bloqueos al recargar.
+8. **Atomicidad SQLite nativa verificada para PIN y bloqueos.** Los adaptadores Drizzle usan la
+   sesión transaccional nativa de `specs/001-pos-checkout.md`, verificada 2026-12-16 con `cargo
+   test --lib` (14 pruebas), build Tauri debug y arranque del ejecutable con base nueva íntegra.
+   La UI usa persistencia SQLite en web (Wasm/OPFS) y Tauri, con memoria solo en `?demo=1` o
+   fallback sin OPFS (donde usuarios, PIN y bloqueos se pierden al recargar).
 9. **Dependencia de WebCrypto.** `WebCryptoPinHasher` requiere `crypto.subtle` (contexto seguro o
    WebView con WebCrypto). El seed y los tests dependen de esta API en Node moderno/navegador.

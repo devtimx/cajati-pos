@@ -113,4 +113,35 @@ describe('WorkerSqliteClient', () => {
     expect(worker.terminated).toBe(true);
     await expect(client.select('select 1')).rejects.toThrow('WEB_SQLITE_CLOSED');
   });
+
+  it('exporta bytes de la base mediante el worker', async () => {
+    const { worker, client } = createClient();
+    const bytes = new Uint8Array([1, 2, 3]);
+
+    const exported = client.exportDatabase();
+    const request = worker.last();
+    expect(request).toMatchObject({ type: 'export' });
+    worker.respond({ id: request.id, ok: true, payload: { bytes } });
+
+    await expect(exported).resolves.toEqual(bytes);
+  });
+
+  it('importa bytes y propaga estadisticas o errores del worker', async () => {
+    const { worker, client } = createClient();
+    const bytes = new Uint8Array([4, 5, 6]);
+
+    const imported = client.importDatabase(bytes);
+    const request = worker.last();
+    expect(request).toMatchObject({ type: 'import', bytes });
+    worker.respond({
+      id: request.id,
+      ok: true,
+      payload: { products: 12, customers: 1, sales: 3 },
+    });
+    await expect(imported).resolves.toEqual({ products: 12, customers: 1, sales: 3 });
+
+    const failed = client.importDatabase(bytes);
+    worker.respond({ id: worker.last().id, ok: false, error: 'INVALID_BACKUP_INTEGRITY' });
+    await expect(failed).rejects.toThrow('INVALID_BACKUP_INTEGRITY');
+  });
 });

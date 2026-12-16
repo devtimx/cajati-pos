@@ -4,6 +4,7 @@ import type {
   WebSqlResponse,
 } from './protocol';
 import { WEB_DATABASE_FILENAME } from './protocol';
+import type { SnapshotStats } from './web-backup-validation';
 import type { TauriQueryResult, TauriSqlDatabase } from '../client';
 
 /** Distributed `Omit` so each request variant keeps its own shape. */
@@ -66,6 +67,15 @@ export class WorkerSqliteClient implements TauriSqlDatabase {
       mode: 'run',
     });
     return { rowsAffected: payload.rowsAffected };
+  }
+
+  async exportDatabase(): Promise<Uint8Array> {
+    const payload = await this.request<{ bytes: Uint8Array }>({ type: 'export' });
+    return payload.bytes;
+  }
+
+  async importDatabase(bytes: Uint8Array): Promise<SnapshotStats> {
+    return this.request<SnapshotStats>({ type: 'import', bytes });
   }
 
   async close(): Promise<void> {

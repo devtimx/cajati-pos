@@ -11,16 +11,16 @@ import {
   Upload,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { User } from '../../../core/domain/entities';
 import { isAppError } from '../../../core/domain/errors';
 import { appContainer } from '../../composition-root';
+import { refreshActiveShift } from '../../lib/active-shift';
 import { downloadTextFile } from '../../lib/download';
 import { usePosStore } from '../../store/pos-store';
-import { useSessionStore } from '../../store/session-store';
+import { useSessionStore, toSessionUser, type SessionUser } from '../../store/session-store';
 import { useSettingsStore } from '../../store/settings-store';
 
 interface SettingsPageProps {
-  user: User;
+  user: SessionUser;
 }
 
 interface SettingsFormState {
@@ -51,6 +51,9 @@ export function SettingsPage({ user }: SettingsPageProps) {
   const [backupError, setBackupError] = useState<string | null>(null);
   const [restoreSummary, setRestoreSummary] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [newPassphrase, setNewPassphrase] = useState('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState('');
+  const [restorePassphrase, setRestorePassphrase] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -102,12 +105,26 @@ export function SettingsPage({ user }: SettingsPageProps) {
     if (backupBusy) {
       return;
     }
+    if (newPassphrase.length < 8 || newPassphrase.length > 200) {
+      setBackupError('La contraseña del respaldo debe tener entre 8 y 200 caracteres.');
+      return;
+    }
+    if (newPassphrase !== confirmPassphrase) {
+      setBackupError('Las contraseñas no coinciden.');
+      return;
+    }
     setBackupBusy(true);
     setBackupError(null);
     setRestoreSummary(null);
     try {
-      const file = await appContainer.createBackup.execute({ actorUserId: user.id });
+      const file = await appContainer.createBackup.execute({
+        actorUserId: user.id,
+        passphrase: newPassphrase,
+      });
       downloadTextFile(file.fileName, file.content, file.mimeType);
+      setNewPassphrase('');
+      setConfirmPassphrase('');
+      setRestoreSummary('Respaldo cifrado descargado. Conserva la contraseña: sin ella no se puede restaurar.');
     } catch (caught) {
       setBackupError(errorMessage(caught, 'No se pudo generar el respaldo.'));
     } finally {
@@ -128,17 +145,23 @@ export function SettingsPage({ user }: SettingsPageProps) {
         actorUserId: user.id,
         fileName: file.name,
         content,
+        ...(restorePassphrase.length > 0 ? { passphrase: restorePassphrase } : {}),
       });
       setRestoreSummary(`${result.summary} · ${result.restoredAt.toLocaleString('es-MX')}`);
+      setRestorePassphrase('');
       // The restored snapshot may predate the current settings or even the
       // signed-in account; refresh both so the UI never shows stale data.
       await useSettingsStore.getState().load();
       setForm(null);
       const restoredActor = await appContainer.users.findById(user.id);
+      usePosStore.getState().clearCart();
+      usePosStore.getState().resetShiftSummary();
       if (!restoredActor || !restoredActor.active) {
         useSessionStore.getState().signOut();
-        usePosStore.getState().clearCart();
-        usePosStore.getState().resetShiftSummary();
+      } else {
+        const session = toSessionUser(restoredActor);
+        useSessionStore.getState().setUser(session);
+        await refreshActiveShift(session.id);
       }
     } catch (caught) {
       setBackupError(errorMessage(caught, 'No se pudo restaurar el respaldo.'));
@@ -303,8 +326,38 @@ export function SettingsPage({ user }: SettingsPageProps) {
               <p className="text-xs font-semibold text-ink">Crear respaldo</p>
             </div>
             <p className="mt-1 text-[10px] leading-4 text-muted">
-              Descarga un archivo con ventas, inventario, clientes, turnos y configuración.
+              Descarga un archivo cifrado (AES-256-GCM) con ventas, inventario, clientes,
+              turnos y configuración. La contraseña no se guarda en el dispositivo.
             </p>
+            <div className="mt-3 space-y-2">
+              <label className="block">
+                <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                  Contraseña del respaldo
+                </span>
+                <input
+                  type="password"
+                  value={newPassphrase}
+                  onChange={(event) => setNewPassphrase(event.target.value)}
+                  maxLength={200}
+                  autoComplete="new-password"
+                  placeholder="Mínimo 8 caracteres"
+                  className="mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                  Confirmar contraseña
+                </span>
+                <input
+                  type="password"
+                  value={confirmPassphrase}
+                  onChange={(event) => setConfirmPassphrase(event.target.value)}
+                  maxLength={200}
+                  autoComplete="new-password"
+                  className="mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+                />
+              </label>
+            </div>
             <button
               type="button"
               onClick={() => void createBackup()}
@@ -326,8 +379,22 @@ export function SettingsPage({ user }: SettingsPageProps) {
               <p className="text-xs font-semibold text-ink">Restaurar respaldo</p>
             </div>
             <p className="mt-1 text-[10px] leading-4 text-muted">
-              Reemplaza la información actual con el contenido del archivo seleccionado.
+              Reemplaza la información actual con el contenido del archivo seleccionado. Si el
+              respaldo está cifrado, ingresa su contraseña antes de seleccionar el archivo.
             </p>
+            <label className="mt-3 block">
+              <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                Contraseña del respaldo (si está cifrado)
+              </span>
+              <input
+                type="password"
+                value={restorePassphrase}
+                onChange={(event) => setRestorePassphrase(event.target.value)}
+                maxLength={200}
+                autoComplete="new-password"
+                className="mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+              />
+            </label>
             <label
               className={[
                 'mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-line bg-panel text-xs font-bold text-ink transition-colors',
@@ -386,8 +453,8 @@ export function SettingsPage({ user }: SettingsPageProps) {
           <ShieldCheck size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
           <p>
             {appContainer.backupAvailable
-              ? 'Esta entrega serializa el estado en memoria. En la versión de escritorio con Tauri, el respaldo copiará el archivo cajati.sqlite tras verificar su integridad con PRAGMA integrity_check.'
-              : 'El respaldo del archivo cajati.sqlite aún no está implementado en este modo. Mientras tanto, no borres los datos del dispositivo ni desinstales la aplicación: no existe todavía una copia verificada que puedas restaurar.'}
+              ? 'El respaldo descarga una copia cifrada con contraseña de la base SQLite (o del estado en memoria en modo demo). Restaurar descifra, valida integridad, esquema y administrador activo antes de reemplazar los datos; también acepta respaldos antiguos sin cifrar.'
+              : 'El respaldo del archivo SQLite en este modo aún no está implementado. Mientras tanto, no borres los datos del dispositivo ni desinstales la aplicación: no existe todavía una copia verificada que puedas restaurar.'}
           </p>
         </div>
       </section>

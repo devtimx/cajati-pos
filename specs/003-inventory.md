@@ -2,6 +2,10 @@
 
 - **Estado:** Implementado (MVP v0.2), pendiente de aprobación formal.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
+- **Revisión:** 2026-12-16 — nota de estado: persistencia SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de estado: puente Rust verificado (compilación, 14 pruebas, ejecutable y migraciones) y respaldo/restauración nativa Tauri implementados; la restauración exige integridad, esquema y administrador activo; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de cierre de riesgos: respaldo SQLite verificado también en web OPFS, validación Zod completa del respaldo demo y sesión de UI sanitizada; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de smoke real y corrección: en navegador Chromium con SQLite Wasm y OPFS el alta/edición de producto y el ajuste de inventario se mostraban con nombre y categoría correctos; se aliasó `categories.name` como `category_name` en las cuatro consultas de producto de `DrizzleProductRepository` porque ambos adaptadores serializan filas como objetos y colisionaban `products.name`/`categories.name` (regresión en `drizzle-repositories.test.ts` con `node:sqlite`); suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `inventory` (Catálogo e Inventario).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 2 (RF-02.1, RF-02.2, RF-02.3, RF-02.4).
 - **Depende de:** Módulo 1 (ventas generan movimientos `OUT_SALE`), Módulo 5 (roles).
@@ -434,9 +438,12 @@ trabajo.
   actualiza en la misma transacción que el movimiento.
 - En memoria el rollback es atómico por snapshot. En SQLite la unidad de trabajo Drizzle está
   implementada y usa la sesión transaccional nativa de `specs/001-pos-checkout.md` (`BEGIN
-  IMMEDIATE` sobre una conexión dedicada) en lugar del pool de `tauri-plugin-sql`. La compilación
-  nativa sigue pendiente de verificación y la UI aún usa `InMemoryDatabase`.
-- La UI usa `InMemoryDatabase` con seed demo; los repositorios Drizzle ya implementan los
+  IMMEDIATE` sobre una conexión dedicada) en el pool Rust único, tras eliminar
+  `tauri-plugin-sql`. Verificado 2026-12-16 con `cargo test --lib` (14 pruebas), build Tauri
+  debug y arranque con base nueva íntegra.
+- Actualización 2026-12-16: la UI ya consume el adaptador Drizzle mediante `bootstrapApp()`:
+  SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y seed en memoria solo con `?demo=1` (o
+  fallback `:memory:` con aviso si falta OPFS). Los repositorios Drizzle implementan los
   contratos de productos, categorías, inventario y auditoría.
 
 ---
@@ -457,10 +464,15 @@ trabajo.
   - Importación CSV: creación/actualización, categorías, movimientos `IMPORT`, rechazo atómico
     con filas inválidas, encabezados incompletos, SKU repetidos, stock negativo, comillas/comas/
     saltos de línea escapados y export/reimportación del catálogo completo.
-- Estado verificado de la suite completa: **95 pruebas en verde** en 10 archivos
-  (`npm test`), `npx tsc --noEmit` y `npm run build` limpios.
-- Flujo de UI pendiente de verificación en navegador al cierre de esta spec (ver Completion
-  Report).
+- Estado verificado de la suite completa (actualización 2026-12-16): **148 pruebas en verde** en
+  20 archivos (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit` y
+  `npm run build` limpios.
+- `src/infrastructure/repositories/drizzle/drizzle-repositories.test.ts` (regresión con
+  `node:sqlite`): el join de producto devuelve `products.name` como nombre y `categories.name`
+  como categoría (`category_name`), sin colisión en filas-objeto.
+- Flujo de UI no automatizado en Vitest (entorno Node); smoke manual en navegador real verificado
+  el 2026-12-16 (alta/edición de producto, ajuste de Kardex y persistencia tras recargar), sin
+  automatización en CI.
 
 ---
 
@@ -469,11 +481,12 @@ trabajo.
 1. **Excel `.xlsx` no implementado.** RF-02.4 menciona CSV/Excel; la entrega cubre CSV RFC 4180
    únicamente. La UI acepta archivo `.csv` o texto pegado; no hay lector `.xlsx` ni dependencia
    de hoja de cálculo.
-2. **SQLite con transacción nativa sin verificar en ejecución.** La sesión de
-   `specs/001-pos-checkout.md` implementa `BEGIN IMMEDIATE` sobre una conexión dedicada, pero
-   `cargo` no está disponible en este entorno: no habilitar escrituras reales de
-   inventario/financieras sobre `DrizzleCheckoutUnitOfWork` hasta validar `cargo check` y el flujo
-   en `npm run tauri dev`, y hasta conectar la UI al adaptador.
+2. **SQLite con transacción nativa verificada en ejecución.** La sesión de
+   `specs/001-pos-checkout.md` implementa `BEGIN IMMEDIATE` sobre una conexión dedicada del pool
+   Rust único. Verificado 2026-12-16: `cargo test --lib` (14 pruebas), `cargo check`, build Tauri
+   debug y arranque del ejecutable con base nueva en WAL e `integrity_check = ok`. La UI está
+   conectada al adaptador (SQLite Wasm/OPFS en web, nativo en Tauri; `?demo=1` en memoria);
+   queda pendiente validar el flujo completo en escritorio/móvil.
 3. **Sin reactivación de productos.** La baja lógica es terminal en la UI y no existe caso de uso
    `ReactivateProduct`; la importación CSV puede actualizar un producto inactivo pero conserva
    `active = false`.

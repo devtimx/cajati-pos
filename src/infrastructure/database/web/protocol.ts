@@ -8,6 +8,8 @@ export type WebSqlMode = 'all' | 'run';
 export type WebSqlRequest =
   | { type: 'open'; id: number; filename: string }
   | { type: 'exec'; id: number; sql: string; params: unknown[]; mode: WebSqlMode }
+  | { type: 'export'; id: number }
+  | { type: 'import'; id: number; bytes: Uint8Array }
   | { type: 'close'; id: number };
 
 export interface WebSqlOpenResult {

@@ -49,6 +49,7 @@ export const customerPaymentSchema = z.object({
 });
 
 export const listCustomerPaymentsSchema = z.object({
+  actorUserId: idSchema,
   customerId: idSchema,
 });
 

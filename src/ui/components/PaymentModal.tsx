@@ -5,6 +5,8 @@ import {
   CreditCard,
   HandCoins,
   LoaderCircle,
+  Percent,
+  ShieldCheck,
   Ticket,
   X,
   type LucideIcon,
@@ -13,6 +15,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Customer, PaymentMethod } from '../../core/domain/entities';
 import { formatCents } from '../../core/domain/money';
 import { isAppError } from '../../core/domain/errors';
+import type { LoginUserSummary } from '../../core/use-cases/users/list-login-users';
 import { appContainer } from '../composition-root';
 import { centsToInput, parseMoneyInput } from '../lib/money-input';
 import { paymentMethodLabel } from '../lib/format';
@@ -35,6 +38,7 @@ const NON_CASH_METHODS = PAYMENT_METHODS.filter(
 
 interface PaymentModalProps {
   totalCents: number;
+  discountCents: number;
   shiftId: string;
   onClose: () => void;
 }
@@ -68,7 +72,12 @@ function MethodButton({
   );
 }
 
-export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps) {
+export function PaymentModal({
+  totalCents,
+  discountCents,
+  shiftId,
+  onClose,
+}: PaymentModalProps) {
   const idempotencyKey = useRef(crypto.randomUUID()).current;
   const [method, setMethod] = useState<PaymentMethod>('CASH');
   const [split, setSplit] = useState(false);
@@ -82,8 +91,12 @@ export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps
   const [reference, setReference] = useState('');
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customerId, setCustomerId] = useState('');
+  const [authorizers, setAuthorizers] = useState<LoginUserSummary[]>([]);
+  const [authorizerUserId, setAuthorizerUserId] = useState('');
+  const [authorizerPin, setAuthorizerPin] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const hasManualDiscount = discountCents > 0;
 
   useEffect(() => {
     let active = true;
@@ -97,6 +110,20 @@ export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps
       .catch(() => {
         if (active) {
           setError('No se pudieron cargar los clientes.');
+        }
+      });
+    appContainer.listLoginUsers
+      .execute()
+      .then((items) => {
+        if (active) {
+          setAuthorizers(
+            items.filter((item) => item.role === 'ADMIN' || item.role === 'SUPERVISOR'),
+          );
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setError('No se pudieron cargar los autorizadores.');
         }
       });
     return () => {
@@ -130,7 +157,15 @@ export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps
     !requiresCustomer ||
     (selectedCustomer !== null &&
       selectedCustomer.currentDebtCents + creditCents <= selectedCustomer.creditLimitCents);
-  const canSubmit = splitIsValid && cashIsValid && creditIsValid && !submitting;
+  const discountAuthorizationValid =
+    !hasManualDiscount ||
+    (authorizerUserId.length > 0 && /^\d{4,6}$/.test(authorizerPin));
+  const canSubmit =
+    splitIsValid &&
+    cashIsValid &&
+    creditIsValid &&
+    discountAuthorizationValid &&
+    !submitting;
 
   const cashSuggestions = useMemo(() => {
     if (cashAppliedCents <= 0) {
@@ -213,10 +248,16 @@ export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps
         lines: state.cart.map((entry) => ({
           productId: entry.product.id,
           quantity: entry.quantity,
-          discountCents: 0,
+          discountCents: entry.discountCents,
         })),
         payments: buildPayments(),
         cashTenderedCents: cashAppliedCents > 0 ? (cashReceivedCents ?? 0) : 0,
+        ...(hasManualDiscount
+          ? {
+              authorizerUserId,
+              authorizerPin,
+            }
+          : {}),
       });
       usePosStore.getState().recordSale(result.sale);
     } catch (caught) {
@@ -269,6 +310,69 @@ export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps
 
         <div className="grid flex-1 gap-5 px-5 py-5 sm:px-6 lg:grid-cols-[1.15fr_0.85fr]">
           <div className="min-w-0">
+            {hasManualDiscount && (
+              <div className="mb-5 rounded-2xl border border-warning/30 bg-warning/5 p-4">
+                <div className="flex items-start gap-2">
+                  <Percent size={16} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+                  <div>
+                    <p className="text-xs font-bold text-ink">Descuento manual</p>
+                    <p className="mt-0.5 text-[11px] text-muted">
+                      Total descontado: <span className="tabular font-bold text-warning">{formatCents(discountCents)}</span>. Requiere autorización de un supervisor o administrador activo.
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  <label>
+                    <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                      Autoriza
+                    </span>
+                    <select
+                      value={authorizerUserId}
+                      onChange={(event) => {
+                        setAuthorizerUserId(event.target.value);
+                        setError(null);
+                      }}
+                      disabled={submitting}
+                      className="mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+                    >
+                      <option value="">Selecciona supervisor</option>
+                      {authorizers.map((authorizer) => (
+                        <option key={authorizer.id} value={authorizer.id}>
+                          {authorizer.name} ({authorizer.role === 'ADMIN' ? 'Administrador' : 'Supervisor'})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                      PIN del autorizador
+                    </span>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      value={authorizerPin}
+                      disabled={submitting}
+                      maxLength={6}
+                      onChange={(event) => {
+                        setAuthorizerPin(event.target.value.replace(/\D/g, '').slice(0, 6));
+                        setError(null);
+                      }}
+                      className="tabular mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm font-bold tracking-[0.3em] text-ink outline-none focus:border-accent/70"
+                    />
+                  </label>
+                </div>
+                {authorizers.length === 0 && (
+                  <p className="mt-2 text-[11px] font-semibold text-danger">
+                    No hay supervisores o administradores activos para autorizar el descuento.
+                  </p>
+                )}
+                <p className="mt-2 flex items-center gap-1.5 text-[10px] text-subtle">
+                  <ShieldCheck size={12} aria-hidden="true" />
+                  La autorización se valida en el servidor local con bloqueo por intentos fallidos y queda auditada.
+                </p>
+              </div>
+            )}
             <fieldset disabled={submitting}>
               <legend className="text-xs font-bold uppercase tracking-[0.16em] text-muted">
                 Forma de pago
@@ -505,8 +609,16 @@ export function PaymentModal({ totalCents, shiftId, onClose }: PaymentModalProps
           <aside className="flex flex-col rounded-2xl border border-line bg-panel-soft/35 p-4">
             <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-muted">Resumen</p>
             <div className="mt-3 space-y-2 text-sm">
+              {discountCents > 0 && (
+                <div className="flex justify-between gap-3">
+                  <span className="text-muted">Descuento</span>
+                  <span className="tabular font-semibold text-warning">
+                    − {formatCents(discountCents)}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between gap-3">
-                <span className="text-muted">Total</span>
+                <span className="text-muted">Total a cobrar</span>
                 <span className="tabular font-bold text-ink">{formatCents(totalCents)}</span>
               </div>
               <div className="flex justify-between gap-3">

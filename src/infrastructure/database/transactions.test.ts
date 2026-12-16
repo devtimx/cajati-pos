@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DrizzleCheckoutUnitOfWork } from '../repositories/drizzle/drizzle-repositories';
-import { createDrizzleProxy } from './client';
+import { createDrizzleProxy, createTauriCommandDatabase } from './client';
 import { products } from './schema';
 import {
   TauriTransactionRunner,
@@ -210,6 +210,36 @@ describe('createDrizzleProxy', () => {
     const rows = await db.select({ id: products.id, name: products.name }).from(products);
 
     expect(rows).toEqual([{ id: 'p2', name: 'Fuera de sesión' }]);
+  });
+});
+
+describe('createTauriCommandDatabase', () => {
+  it('routes autocommit writes and reads through the native execute_statement command', async () => {
+    const { invoker, calls } = createInvoker((command) => {
+      if (command === 'execute_statement') {
+        return [{ id: 'p1' }];
+      }
+      return undefined;
+    });
+    const database = createTauriCommandDatabase(invoker);
+
+    await database.execute('insert into "products" ("id") values (?)', ['p1']);
+    const rows = await database.select<Array<Record<string, unknown>>>(
+      'select "id" from "products"',
+      [],
+    );
+
+    expect(rows).toEqual([{ id: 'p1' }]);
+    expect(calls).toEqual([
+      {
+        command: 'execute_statement',
+        args: { sql: 'insert into "products" ("id") values (?)', params: ['p1'] },
+      },
+      {
+        command: 'execute_statement',
+        args: { sql: 'select "id" from "products"', params: [] },
+      },
+    ]);
   });
 });
 

@@ -1,12 +1,13 @@
 import { Delete, LoaderCircle, LockKeyhole, ShieldCheck, Store, UserRound } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { User, UserRole } from '../../../core/domain/entities';
+import type { UserRole } from '../../../core/domain/entities';
 import { isAppError } from '../../../core/domain/errors';
 import { appContainer } from '../../composition-root';
 import type { LoginUserSummary } from '../../../core/use-cases/users/list-login-users';
+import { toSessionUser, type SessionUser } from '../../store/session-store';
 
 interface LoginScreenProps {
-  onLogin: (user: User) => void;
+  onLogin: (user: SessionUser) => void;
   demo?: boolean;
   volatile?: boolean;
   notice?: string | null;
@@ -70,7 +71,7 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
         userId: selected.id,
         pin: candidatePin,
       });
-      onLogin(user);
+      onLogin(toSessionUser(user));
     } catch (caught) {
       setPin('');
       setError(

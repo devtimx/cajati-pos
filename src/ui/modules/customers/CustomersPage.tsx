@@ -12,17 +12,17 @@ import {
   Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { Customer, CustomerPayment, PaymentMethod, User } from '../../../core/domain/entities';
+import type { Customer, CustomerPayment, PaymentMethod } from '../../../core/domain/entities';
 import { isAppError } from '../../../core/domain/errors';
 import { formatCents } from '../../../core/domain/money';
 import { appContainer } from '../../composition-root';
 import { ModalShell } from '../../components/ModalShell';
 import { formatDateTime, paymentMethodLabel } from '../../lib/format';
 import { centsToInput, parseMoneyInput } from '../../lib/money-input';
-import { useSessionStore } from '../../store/session-store';
+import { useSessionStore, type SessionUser } from '../../store/session-store';
 
 interface CustomersPageProps {
-  user: User;
+  user: SessionUser;
 }
 
 interface CustomerFormState {
@@ -234,7 +234,10 @@ export function CustomersPage({ user }: CustomersPageProps) {
     setHistoryLoading(true);
     setHistory([]);
     try {
-      const payments = await appContainer.listCustomerPayments.execute({ customerId: customer.id });
+      const payments = await appContainer.listCustomerPayments.execute({
+        actorUserId: user.id,
+        customerId: customer.id,
+      });
       setHistory(payments);
     } catch {
       setHistory([]);

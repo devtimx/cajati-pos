@@ -1,3 +1,4 @@
+import { ALL_ROLES, assertRole } from '../../domain/authorization';
 import type { CustomerPayment } from '../../domain/entities';
 import { AppError } from '../../domain/errors';
 import type { CashMovement } from '../../domain/entities';
@@ -134,10 +135,18 @@ export class RegisterCustomerPayment {
 export class ListCustomerPayments {
   constructor(private readonly unitOfWork: CheckoutUnitOfWork) {}
 
-  async execute(rawRequest: { customerId: string }): Promise<CustomerPayment[]> {
+  async execute(rawRequest: {
+    actorUserId: string;
+    customerId: string;
+  }): Promise<CustomerPayment[]> {
     const input = listCustomerPaymentsSchema.parse(rawRequest);
-    return this.unitOfWork.run((repositories) =>
-      repositories.customers.listPayments(input.customerId),
-    );
+    return this.unitOfWork.run(async (repositories) => {
+      const actor = await repositories.users.findById(input.actorUserId);
+      assertRole(actor, ALL_ROLES, {
+        action: 'consultar el historial de abonos',
+        actorUserId: input.actorUserId,
+      });
+      return repositories.customers.listPayments(input.customerId);
+    });
   }
 }

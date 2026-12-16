@@ -404,6 +404,7 @@ export function PosPage() {
       {paymentOpen && totals && activeShift && shiftOpen && (
         <PaymentModal
           totalCents={totals.totalCents}
+          discountCents={totals.discountCents}
           shiftId={activeShift.id}
           onClose={closePayment}
         />

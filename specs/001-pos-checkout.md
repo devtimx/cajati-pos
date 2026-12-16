@@ -2,6 +2,10 @@
 
 - **Estado:** Borrador implementado (MVP v0.1), pendiente de aprobación formal.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
+- **Revisión:** 2026-12-16 — nota de estado: UI conectada a SQLite nativo/Wasm-OPFS, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de cierre de riesgos: sesión de UI sanitizada (`SessionUser` sin `pinHash`) y refrescada tras restaurar respaldo; `CompleteSale` rechaza cliente inactivo en venta con porción a crédito (`CUSTOMER_INACTIVE`); respaldo SQLite verificado también en web OPFS; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de smoke real: verificado en navegador Chromium con SQLite Wasm y OPFS el alta de producto, entrada de inventario, apertura de turno, venta en efectivo y persistencia al recargar; la cabecera POS rehidrata contadores desde el turno persistido (`refreshActiveShift` + `GetShiftSummary`) al iniciar sesión, recargar y restaurar respaldo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `pos` (Punto de Venta y Cobro).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 1 (RF-01.1 a RF-01.6) y §4 Modelo de Datos.
 - **Implementación:** `src/core/use-cases/checkout/complete-sale.ts`, `src/core/domain/{cart,tax,money}.ts`, `src/ui/modules/pos/PosPage.tsx`.
@@ -349,6 +353,7 @@ Y no se escribe ningún dato
 | `CASH_TENDER_INVALID` | Efectivo recibido insuficiente o sin pago en efectivo | Rechazo |
 | `CREDIT_REQUIRES_CUSTOMER` | Crédito sin cliente | Rechazo |
 | `CUSTOMER_NOT_FOUND` | Cliente inexistente | Rechazo |
+| `CUSTOMER_INACTIVE` | Cliente dado de baja en venta con porción a crédito o abono | Rechazo |
 | `CREDIT_LIMIT_EXCEEDED` | Deuda + cargo > límite | Rechazo |
 | `TAX_CONFIGURATION_INVALID` | Configuración fiscal inconsistente | Rechazo |
 
@@ -393,11 +398,20 @@ pruebas para integrar cambios.
    dedicada, `foreign_keys = ON`, WAL) con sesiones interactivas para las lecturas dentro de la
    transacción, expuesto a la UI por `TauriTransactionRunner`
    (`src/infrastructure/database/transactions.ts`) y consumido por `DrizzleCheckoutUnitOfWork`.
-   Queda pendiente: verificar la compilación nativa (`cargo check` / `npm run tauri dev`), conectar
-   la UI al adaptador (sigue con `InMemoryDatabase` y `openTauriDatabase()` sin uso) y envolver en
-   la unidad de trabajo las escrituras que hoy ocurren fuera de ella.
+   Actualización 2026-12-16: la UI ya consume los adaptadores mediante `bootstrapApp()`
+   (`openTauriDatabase()` en Tauri y `openWebDatabase()` con SQLite Wasm/OPFS en navegador;
+   `?demo=1` mantiene el seed en memoria) y el primer administrador se crea con
+   `CreateFirstAdmin` si no hay usuarios. Verificado 2026-12-16: `cargo test --lib` (14 pruebas),
+   `npm run tauri build -- --debug --no-bundle` y arranque del ejecutable con base nueva en WAL,
+   `PRAGMA integrity_check = ok` y migración 1 aplicada; el plugin SQL se eliminó y el pool Rust
+   ejecuta migraciones, consultas, transacciones y respaldo. Quedan pendientes: validar el flujo
+   completo de UI en escritorio/móvil y envolver en la unidad de trabajo las escrituras que hoy
+   ocurren fuera de ella.
 2. **Unit snapshot en ticket:** `SaleLine` aún no persiste la unidad; la UI consulta el
    catálogo para mostrar `kg`/`L`. Persistirla es un cambio de esquema pendiente.
 3. **Sin impresión ESC/POS nativa:** solo `window.print()`.
-4. **Sin autenticación PIN:** el usuario y turno demo están fijos en el composition root.
+4. **Autenticación PIN (actualizado 2026-12-16):** el login por usuario/PIN, roles y el primer
+   administrador están implementados en `specs/005-users-pin-roles.md`; en una instalación sin
+   usuarios la UI exige crear el primer administrador antes de iniciar sesión. La UI almacena solo
+   `SessionUser` (`id`, `name`, `role`, `active`) sin `pinHash` ni estado de bloqueo.
 5. **Descuentos:** el dominio los soporta, pero la UI de esta entrega envía `0`.

@@ -10,13 +10,13 @@ export function useCartTotals(): CartTotals | null {
       return null;
     }
     return calculateCart(
-      cart.map(({ product, quantity }) => ({
+      cart.map(({ product, quantity, discountCents }) => ({
         productId: product.id,
         productName: product.name,
         quantity,
         unitPriceCents: product.priceCents,
         unitCostCents: product.costCents,
-        discountCents: 0,
+        discountCents,
         tax: {
           ivaBasisPoints: product.taxIvaBasisPoints,
           iepsBasisPoints: product.taxIepsBasisPoints,

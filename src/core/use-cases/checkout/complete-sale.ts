@@ -261,6 +261,11 @@ export class CompleteSale {
           customerId: input.customerId,
         });
       }
+      if (!customer.active) {
+        throw new AppError('CUSTOMER_INACTIVE', 'El cliente está dado de baja.', {
+          customerId: customer.id,
+        });
+      }
       if (customer.currentDebtCents + creditCents > customer.creditLimitCents) {
         throw new AppError(
           'CREDIT_LIMIT_EXCEEDED',

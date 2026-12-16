@@ -2,9 +2,9 @@ import { AppError } from '../../core/domain/errors';
 import type { BackupFile, BackupRestoreResult, BackupService } from '../../core/ports/backup';
 
 /**
- * Placeholder for persistent backends until the native SQLite copy/restore
- * adapter lands. It fails loudly instead of exporting a partial snapshot that
- * could be mistaken for a real backup.
+ * Used for persistent backends that have no snapshot/restore adapter yet (the
+ * web OPFS build). It fails loudly instead of exporting a partial snapshot
+ * that could be mistaken for a real backup.
  */
 export class UnavailableBackupService implements BackupService {
   constructor(

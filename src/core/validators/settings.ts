@@ -17,14 +17,23 @@ export const updateBusinessSettingsSchema = z.object({
   ticketFooter: z.string().trim().max(200).optional().or(z.literal('')),
 });
 
+const backupPassphraseSchema = z
+  .string()
+  .min(8, 'La contraseña del respaldo debe tener al menos 8 caracteres.')
+  .max(200, 'La contraseña del respaldo no puede exceder 200 caracteres.');
+
 export const createBackupSchema = z.object({
   actorUserId: idSchema,
+  passphrase: backupPassphraseSchema,
 });
 
 export const restoreBackupSchema = z.object({
   actorUserId: idSchema,
   fileName: z.string().trim().min(1).max(200),
   content: z.string().min(2).max(20_000_000),
+  // Optional because legacy v1 backups are still accepted; encrypted v2 files
+  // fail with BACKUP_PASSPHRASE_REQUIRED when omitted.
+  passphrase: z.string().max(200).optional(),
 });
 
 export type UpdateBusinessSettingsRequest = z.input<typeof updateBusinessSettingsSchema>;

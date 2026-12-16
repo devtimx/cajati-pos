@@ -20,7 +20,6 @@ import type {
   InventoryMovement,
   Product,
   ProductUnit,
-  User,
 } from '../../../core/domain/entities';
 import { isAppError } from '../../../core/domain/errors';
 import { formatCents } from '../../../core/domain/money';
@@ -29,9 +28,10 @@ import { ModalShell } from '../../components/ModalShell';
 import { downloadTextFile } from '../../lib/download';
 import { formatDateTime, formatQuantity, unitLabel } from '../../lib/format';
 import { centsToInput, parseMoneyInput } from '../../lib/money-input';
+import type { SessionUser } from '../../store/session-store';
 
 interface InventoryPageProps {
-  user: User;
+  user: SessionUser;
 }
 
 const UNIT_OPTIONS: Array<{ value: ProductUnit; label: string }> = [

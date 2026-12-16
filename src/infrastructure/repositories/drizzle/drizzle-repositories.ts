@@ -64,6 +64,14 @@ type InventoryMovementRow = typeof inventoryMovements.$inferSelect;
 
 export const SETTINGS_KEY = 'business';
 
+/**
+ * Drizzle emits joined columns without aliases, but both SQLite adapters
+ * serialize rows as objects keyed by column name. Selecting `products.name`
+ * and `categories.name` unaliased makes the category value overwrite the
+ * product name, so the joined column needs a unique label.
+ */
+const productCategoryName = sql<string | null>`${categories.name}`.as('category_name');
+
 export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
   businessName: 'Mi negocio',
   rfc: '',
@@ -263,7 +271,7 @@ export class DrizzleProductRepository implements ProductRepository {
 
   async findById(id: string): Promise<Product | null> {
     const [row] = await this.db
-      .select({ product: products, categoryName: categories.name })
+      .select({ product: products, categoryName: productCategoryName })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .where(eq(products.id, id))
@@ -276,7 +284,7 @@ export class DrizzleProductRepository implements ProductRepository {
       return [];
     }
     const rows = await this.db
-      .select({ product: products, categoryName: categories.name })
+      .select({ product: products, categoryName: productCategoryName })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .where(inArray(products.id, [...ids]));
@@ -302,7 +310,7 @@ export class DrizzleProductRepository implements ProductRepository {
     }
 
     const rows = await this.db
-      .select({ product: products, categoryName: categories.name })
+      .select({ product: products, categoryName: productCategoryName })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .where(and(...conditions))
@@ -312,7 +320,7 @@ export class DrizzleProductRepository implements ProductRepository {
 
   async listAll(): Promise<Product[]> {
     const rows = await this.db
-      .select({ product: products, categoryName: categories.name })
+      .select({ product: products, categoryName: productCategoryName })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .orderBy(asc(products.name));

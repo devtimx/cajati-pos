@@ -10,6 +10,7 @@ export { WorkerSqliteClient, isWebSqliteAvailable } from './web-sqlite-client';
 
 export interface WebDatabaseHandle {
   db: AppDatabase;
+  client: WorkerSqliteClient;
   /** False when the worker had to fall back to `:memory:`. */
   persistent: boolean;
   vfs: string;
@@ -36,6 +37,7 @@ export async function openWebDatabase(): Promise<WebDatabaseHandle | null> {
     const opened: WebSqlOpenResult = await client.open(WEB_DATABASE_FILENAME);
     return {
       db: createDrizzleProxy(client),
+      client,
       persistent: opened.persistent,
       vfs: opened.vfs,
     };

@@ -27,7 +27,7 @@ export class CreateBackup {
       return user;
     });
 
-    const file = await this.dependencies.backupService.create();
+    const file = await this.dependencies.backupService.create(input.passphrase);
 
     await this.dependencies.unitOfWork.run(async (repositories) => {
       await repositories.auditLogs.append({

@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import type { User } from '../core/domain/entities';
 import { NoticeToast } from './components/NoticeToast';
 import { Sidebar, type ModuleId } from './components/Sidebar';
-import { appContainer, type BootstrapInfo } from './composition-root';
+import type { BootstrapInfo } from './composition-root';
+import { refreshActiveShift } from './lib/active-shift';
 import { LoginScreen } from './modules/auth/LoginScreen';
 import { SetupScreen } from './modules/auth/SetupScreen';
 import { CustomersPage } from './modules/customers/CustomersPage';
@@ -13,7 +13,7 @@ import { SettingsPage } from './modules/settings/SettingsPage';
 import { ShiftPage } from './modules/shifts/ShiftPage';
 import { UsersPage } from './modules/users/UsersPage';
 import { usePosStore } from './store/pos-store';
-import { useSessionStore } from './store/session-store';
+import { useSessionStore, type SessionUser } from './store/session-store';
 import { useSettingsStore } from './store/settings-store';
 
 interface AppProps {
@@ -34,24 +34,13 @@ export function App({ bootstrap }: AppProps) {
       return;
     }
     let active = true;
-    appContainer.shifts
-      .findOpenByUserId(user.id)
-      .then((shift) => {
-        if (active) {
-          useSessionStore.getState().setActiveShift(shift);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          useSessionStore.getState().setActiveShift(null);
-        }
-      });
+    void refreshActiveShift(user.id, () => active);
     return () => {
       active = false;
     };
   }, [user]);
 
-  const handleLogin = (authenticated: User) => {
+  const handleLogin = (authenticated: SessionUser) => {
     useSessionStore.getState().setUser(authenticated);
     setSetupRequired(false);
     setModuleId('pos');

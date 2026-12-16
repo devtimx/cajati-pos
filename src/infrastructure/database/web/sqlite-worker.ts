@@ -13,6 +13,7 @@ import sqlite3InitModule, {
 } from '@sqlite.org/sqlite-wasm';
 import migrationSql from '../migrations/0000_great_blockbuster.sql?raw';
 import { planMigrations } from './migrations';
+import { validateSqliteSnapshot } from './web-backup-validation';
 import type {
   WebSqlMode,
   WebSqlOpenResult,
@@ -24,14 +25,22 @@ const MIGRATIONS = [{ version: 1, sql: migrationSql }];
 
 let sqlite3: Sqlite3Static | null = null;
 let database: Database | null = null;
+let databaseFilename = '';
+let taskQueue: Promise<void> = Promise.resolve();
 
 const scope = globalThis as unknown as {
   onmessage: ((event: MessageEvent<WebSqlRequest>) => void) | null;
   postMessage: (message: WebSqlResponse) => void;
 };
 
+// Every request runs on the same connection; serializing them prevents a
+// backup/restore from interleaving with an in-flight transaction sequence.
 scope.onmessage = (event: MessageEvent<WebSqlRequest>) => {
-  void handle(event.data);
+  const request = event.data;
+  taskQueue = taskQueue.then(
+    () => handle(request),
+    () => handle(request),
+  );
 };
 
 async function handle(request: WebSqlRequest): Promise<void> {
@@ -42,6 +51,12 @@ async function handle(request: WebSqlRequest): Promise<void> {
         return;
       case 'exec':
         respond(request.id, execute(request.sql, request.params, request.mode));
+        return;
+      case 'export':
+        respond(request.id, exportBytes());
+        return;
+      case 'import':
+        respond(request.id, await importBytes(request.bytes));
         return;
       case 'close':
         database?.close();
@@ -71,17 +86,20 @@ async function open(filename: string): Promise<WebSqlOpenResult> {
   }
 
   sqlite3 = await sqlite3InitModule();
+  databaseFilename = filename;
   const selected = selectBackend(sqlite3, filename);
   database = selected.db;
-
-  // WAL is not supported by the OPFS VFS (it needs shared-memory files), so the
-  // journal mode stays at the SQLite default.
-  database.exec('PRAGMA foreign_keys = ON');
-  database.exec('PRAGMA busy_timeout = 5000');
-
-  runMigrations(database);
+  configureDatabase(database);
 
   return openResult(selected.vfs, selected.persistent);
+}
+
+function configureDatabase(db: Database): void {
+  // WAL is not supported by the OPFS VFS (it needs shared-memory files), so the
+  // journal mode stays at the SQLite default.
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec('PRAGMA busy_timeout = 5000');
+  runMigrations(db);
 }
 
 function openResult(vfs?: string, persistent?: boolean): WebSqlOpenResult {
@@ -195,4 +213,92 @@ function execute(
 
   database.exec({ sql, bind });
   return { rowsAffected: Number(database.changes()) };
+}
+
+function reopenPersistent(api: Sqlite3Static, filename: string, vfs: string): Database {
+  if (vfs === 'opfs') {
+    return new api.oo1.OpfsDb(filename, 'ct');
+  }
+  if (vfs === 'opfs-wl') {
+    return new api.oo1.OpfsWlDb(filename, 'ct');
+  }
+  throw new Error('BACKUP_NOT_AVAILABLE');
+}
+
+async function importToVfs(
+  api: Sqlite3Static,
+  vfs: string,
+  filename: string,
+  bytes: Uint8Array,
+): Promise<void> {
+  if (vfs === 'opfs') {
+    await api.oo1.OpfsDb.importDb(filename, bytes);
+    return;
+  }
+  if (vfs === 'opfs-wl') {
+    await api.oo1.OpfsWlDb.importDb(filename, bytes);
+    return;
+  }
+  throw new Error('BACKUP_NOT_AVAILABLE');
+}
+
+function exportBytes(): { bytes: Uint8Array } {
+  if (!database || !sqlite3) {
+    throw new Error('WEB_SQLITE_NOT_OPEN');
+  }
+  if (!currentPersistent) {
+    throw new Error('BACKUP_NOT_AVAILABLE');
+  }
+  const bytes = sqlite3.capi.sqlite3_js_db_export(database);
+  if (bytes.byteLength === 0) {
+    throw new Error('BACKUP_CREATE_FAILED');
+  }
+  return { bytes };
+}
+
+/**
+ * Validates a snapshot in an isolated connection before touching OPFS, swaps
+ * the file, then reopens the app connection. Any failure after the swap
+ * restores the bytes exported from the live database just before closing it.
+ */
+async function importBytes(bytes: Uint8Array): Promise<{
+  products: number;
+  customers: number;
+  sales: number;
+}> {
+  if (!database || !sqlite3) {
+    throw new Error('WEB_SQLITE_NOT_OPEN');
+  }
+  if (!currentPersistent) {
+    throw new Error('BACKUP_NOT_AVAILABLE');
+  }
+
+  const stats = validateSqliteSnapshot(sqlite3, bytes);
+  const previous = sqlite3.capi.sqlite3_js_db_export(database);
+  const api = sqlite3;
+  const vfs = currentVfs;
+  const filename = databaseFilename;
+
+  database.close();
+  database = null;
+
+  try {
+    await importToVfs(api, vfs, filename, bytes);
+    database = reopenPersistent(api, filename, vfs);
+    configureDatabase(database);
+    return stats;
+  } catch {
+    try {
+      if (database) {
+        database.close();
+      }
+      await importToVfs(api, vfs, filename, previous);
+      database = reopenPersistent(api, filename, vfs);
+      configureDatabase(database);
+    } catch {
+      // Recovery failed; the caller must not keep operating on a half-open DB.
+      database = null;
+    }
+    throw new Error('BACKUP_RESTORE_FAILED');
+  }
 }

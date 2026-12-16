@@ -172,6 +172,33 @@ describe('CompleteSale', () => {
     ).rejects.toMatchObject({ code: 'CREDIT_LIMIT_EXCEEDED' });
   });
 
+  it('rechaza credito con cliente inactivo y permite efectivo sin credito', async () => {
+    const maria = database.state.customers.find((customer) => customer.id === 'customer-maria')!;
+    maria.active = false;
+
+    await expect(
+      useCase.execute(
+        buildRequest({
+          customerId: 'customer-maria',
+          payments: [{ method: 'CREDIT', amountCents: 1_900 }],
+          cashTenderedCents: 0,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'CUSTOMER_INACTIVE' });
+    expect(database.state.sales).toHaveLength(0);
+    expect(maria.currentDebtCents).toBe(0);
+
+    const cashSale = await useCase.execute(
+      buildRequest({
+        customerId: 'customer-maria',
+        payments: [{ method: 'CASH', amountCents: 1_900 }],
+        cashTenderedCents: 1_900,
+      }),
+    );
+    expect(cashSale.sale.totalCents).toBe(1_900);
+    expect(maria.currentDebtCents).toBe(0);
+  });
+
   it('hace rollback completo si falla el ledger de inventario', async () => {
     const failingUnitOfWork: CheckoutUnitOfWork = {
       run: (work) =>

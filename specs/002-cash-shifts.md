@@ -2,6 +2,10 @@
 
 - **Estado:** Implementado (MVP v0.2), pendiente de aprobación formal.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
+- **Revisión:** 2026-12-16 — nota de estado: persistencia SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de estado: puente Rust verificado (compilación, 14 pruebas, ejecutable y migraciones) y respaldo/restauración nativa Tauri implementados; la restauración exige integridad, esquema y administrador activo; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de cierre de riesgos: respaldo SQLite verificado también en web OPFS, validación Zod completa del respaldo demo, sesión de UI sanitizada (`SessionUser`) y refrescada tras restaurar respaldo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de smoke real y corrección: en navegador Chromium con SQLite Wasm y OPFS la cabecera POS mostraba 0 ventas tras recargar/iniciar sesión aunque el turno estuviera abierto; se añadió `hydrateShiftSummary` en `pos-store` y `refreshActiveShift` (login/recarga/restauración) y se verificó `VENTAS 1 / VENDIDO $18.00 / PROMEDIO $18.00` tras recargar y tras restaurar respaldo; prueba en `src/ui/store/pos-store.test.ts`; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `cash-shifts` (Control de Caja y Turnos).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 3 (RF-03.1, RF-03.2, RF-03.3).
 - **Depende de:** Módulo 1 (ventas), Módulo 5 (usuarios/roles).
@@ -347,10 +351,13 @@ Entonces Zod rechaza la solicitud antes de escribir
 - Los movimientos de caja y la auditoría son inmutables (solo inserción).
 - El cierre actualiza el turno y la auditoría dentro de la misma unidad de trabajo. En memoria el
   rollback es atómico; en SQLite la unidad de trabajo usa la sesión transaccional nativa
-  (`BEGIN IMMEDIATE` sobre una conexión dedicada) descrita en `specs/001-pos-checkout.md`. La
-  compilación nativa está pendiente de verificación y la UI aún no consume el adaptador Drizzle.
-- La UI usa `InMemoryDatabase` con seed demo; el adaptador Drizzle ya implementa los nuevos
-  contratos (`save/update` de turno, movimientos y auditoría).
+  (`BEGIN IMMEDIATE` sobre una conexión dedicada) descrita en `specs/001-pos-checkout.md`.
+  Verificado 2026-12-16: `cargo test --lib` (14 pruebas), build Tauri debug y arranque con base
+  nueva íntegra (WAL, migración 1); el plugin SQL fue reemplazado por el pool Rust único.
+- Actualización 2026-12-16: la UI ya consume el adaptador Drizzle mediante `bootstrapApp()`:
+  SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y seed en memoria solo con `?demo=1` (o
+  fallback `:memory:` con aviso si falta OPFS). El adaptador Drizzle implementa los contratos
+  (`save/update` de turno, movimientos y auditoría).
 
 ## 10. Pruebas
 
@@ -361,18 +368,26 @@ Entonces Zod rechaza la solicitud antes de escribir
   cortes X/Z, bloqueo posterior al cierre y validación Zod.
 - Integración: tras cerrar un turno, `CompleteSale` rechaza con `SHIFT_NOT_OPEN` y los
   movimientos/cierre posteriores también.
-- Estado verificado: **40 pruebas en verde** (`npm test`), `tsc --noEmit` y `npm run build`
-  limpios.
+- `src/ui/store/pos-store.test.ts`: hidratación del resumen de cabecera POS desde
+  `GetShiftSummary` (`hydrateShiftSummary`), acumulación al registrar ventas y reinicio al abrir
+  turno/cerrar sesión; la UI lo refresca en login, recarga y restauración con
+  `refreshActiveShift`.
+- Estado verificado (actualización 2026-12-16): **148 pruebas en verde** en 20 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `tsc --noEmit`, `npm run build` y build
+  Tauri debug limpios.
 - Flujo de UI verificado en navegador: apertura, venta en efectivo, retiro, depósito, gasto,
   corte X, cierre Z con faltante, bloqueo de cobro/F1 y reapertura de turno.
 
 ## 11. Riesgos
 
 1. El adaptador Tauri SQL ya no depende del pool para transacciones: usa la sesión transaccional
-   nativa de `specs/001-pos-checkout.md`. Falta verificar `cargo check`/`npm run tauri dev` y
-   conectar la UI al adaptador, por lo que la entrega demo sigue en memoria y pierde datos al
-   recargar.
-2. La sesión de usuario sigue fija en el composition root hasta implementar PIN.
+   nativa de `specs/001-pos-checkout.md`, verificada en 2026-12-16 con `cargo test --lib` (14
+   pruebas), build Tauri debug y arranque del ejecutable. La UI está conectada al adaptador;
+   `?demo=1` sigue en memoria y pierde datos al recargar.
+2. Actualización 2026-12-16: el login por PIN y roles ya están implementados según
+   `specs/005-users-pin-roles.md`; la UI guarda solo `SessionUser` sanitizado y recalcula sesión y
+   turno tras restaurar un respaldo. No hay notificación push ni revocación inmediata en UI: un
+   cambio de rol/desactivación hecho por otro usuario se rechaza en el siguiente caso de uso.
 3. No hay arqueo por denominaciones ni cancelaciones, por lo que el esperado es una estimación
    operativa basada en ventas y movimientos registrados.
 4. El conteo ciego es una salvaguarda de UI: un usuario con acceso al código o a la base podría

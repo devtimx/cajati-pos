@@ -18,9 +18,10 @@ import { isLocked, remainingLockSeconds } from '../../../core/domain/pin';
 import { appContainer } from '../../composition-root';
 import { ModalShell } from '../../components/ModalShell';
 import { formatDateTime } from '../../lib/format';
+import type { SessionUser } from '../../store/session-store';
 
 interface UsersPageProps {
-  user: User;
+  user: SessionUser;
 }
 
 const ROLE_OPTIONS: Array<{ value: UserRole; label: string; description: string }> = [

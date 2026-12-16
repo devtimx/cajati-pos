@@ -11,14 +11,14 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SalesReport } from '../../../core/domain/reporting';
-import type { User } from '../../../core/domain/entities';
+import type { SessionUser } from '../../store/session-store';
 import { isAppError } from '../../../core/domain/errors';
 import { formatCents } from '../../../core/domain/money';
 import { appContainer } from '../../composition-root';
 import { formatDateTime, formatQuantity, paymentMethodLabel } from '../../lib/format';
 
 interface ReportsPageProps {
-  user: User;
+  user: SessionUser;
 }
 
 type PresetId = 'today' | 'yesterday' | 'week' | 'month';

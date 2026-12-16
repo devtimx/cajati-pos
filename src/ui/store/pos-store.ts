@@ -1,9 +1,11 @@
 import { create } from 'zustand';
 import type { Product, Sale } from '../../core/domain/entities';
+import { divideRoundHalfUp, toQuantityMilli } from '../../core/domain/money';
 
 export interface CartEntry {
   product: Product;
   quantity: number;
+  discountCents: number;
 }
 
 export type NoticeTone = 'success' | 'error' | 'info';
@@ -32,11 +34,13 @@ interface PosState {
   setCategoryId: (categoryId: string | null) => void;
   addProduct: (product: Product) => void;
   setQuantity: (productId: string, quantity: number) => void;
+  setLineDiscount: (productId: string, discountCents: number) => void;
   increment: (productId: string) => void;
   decrement: (productId: string) => void;
   remove: (productId: string) => void;
   clearCart: () => void;
   resetShiftSummary: () => void;
+  hydrateShiftSummary: (summary: ShiftSummary) => void;
   openPayment: () => void;
   closePayment: () => void;
   closeReceipt: () => void;
@@ -92,7 +96,7 @@ export const usePosStore = create<PosState>()((set, get) => ({
         ? state.cart.map((entry) =>
             entry.product.id === product.id ? { ...entry, quantity: nextQuantity } : entry,
           )
-        : [...state.cart, { product, quantity: nextQuantity }],
+        : [...state.cart, { product, quantity: nextQuantity, discountCents: 0 }],
     }));
   },
 
@@ -106,9 +110,38 @@ export const usePosStore = create<PosState>()((set, get) => ({
       get().remove(productId);
       return;
     }
+    const lineGrossCents = divideRoundHalfUp(
+      entry.product.priceCents * toQuantityMilli(next),
+      1_000,
+    );
     set((state) => ({
       cart: state.cart.map((item) =>
-        item.product.id === productId ? { ...item, quantity: next } : item,
+        item.product.id === productId
+          ? {
+              ...item,
+              quantity: next,
+              discountCents: Math.min(item.discountCents, lineGrossCents),
+            }
+          : item,
+      ),
+    }));
+  },
+
+  setLineDiscount: (productId, discountCents) => {
+    const entry = get().cart.find((item) => item.product.id === productId);
+    if (!entry) {
+      return;
+    }
+    const safeDiscount =
+      Number.isSafeInteger(discountCents) && discountCents > 0 ? discountCents : 0;
+    const lineGrossCents = divideRoundHalfUp(
+      entry.product.priceCents * toQuantityMilli(entry.quantity),
+      1_000,
+    );
+    const clamped = Math.min(safeDiscount, lineGrossCents);
+    set((state) => ({
+      cart: state.cart.map((item) =>
+        item.product.id === productId ? { ...item, discountCents: clamped } : item,
       ),
     }));
   },
@@ -134,6 +167,13 @@ export const usePosStore = create<PosState>()((set, get) => ({
 
   clearCart: () => set({ cart: [] }),
   resetShiftSummary: () => set({ shiftSummary: { saleCount: 0, totalCents: 0 } }),
+  hydrateShiftSummary: (summary) =>
+    set({
+      shiftSummary: {
+        saleCount: summary.saleCount,
+        totalCents: summary.totalCents,
+      },
+    }),
   openPayment: () => {
     if (get().cart.length > 0) {
       set({ paymentOpen: true });

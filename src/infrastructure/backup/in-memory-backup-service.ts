@@ -1,9 +1,19 @@
 import { AppError } from '../../core/domain/errors';
 import type { BackupFile, BackupRestoreResult, BackupService } from '../../core/ports/backup';
-import type { InMemoryDatabase, InMemoryState } from '../repositories/in-memory/in-memory-database';
+import type { InMemoryDatabase } from '../repositories/in-memory/in-memory-database';
+import {
+  assertBackupPassphrase,
+  decryptBackupPayload,
+  encryptBackupPayload,
+  parseEncryptedBackupPayload,
+  type BackupEncryptionContext,
+  type EncryptedBackupPayload,
+} from './backup-crypto';
+import { inMemoryStateSchema, type InMemoryStateSnapshot } from './in-memory-state-schema';
 
 const FORMAT = 'cajati-pos-backup';
-const VERSION = 1;
+const LEGACY_VERSION = 1;
+const ENCRYPTED_VERSION = 2;
 
 const DATE_KEYS = new Set([
   'createdAt',
@@ -11,13 +21,24 @@ const DATE_KEYS = new Set([
   'openedAt',
   'closedAt',
   'lockedUntil',
+  'cancelledAt',
 ]);
 
-interface BackupEnvelope {
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+interface LegacyBackupEnvelope {
   format: string;
-  version: number;
+  version: 1;
+  exportedAt?: string;
+  state: unknown;
+}
+
+interface EncryptedBackupEnvelope {
+  format: string;
+  version: 2;
   exportedAt: string;
-  state: InMemoryState;
+  encrypted: EncryptedBackupPayload;
 }
 
 function revive(_key: string, value: unknown): unknown {
@@ -28,40 +49,43 @@ function revive(_key: string, value: unknown): unknown {
   return value;
 }
 
-function assertState(value: unknown): asserts value is InMemoryState {
-  const state = value as Partial<InMemoryState> | null;
-  const arrays: Array<keyof InMemoryState> = [
-    'users',
-    'categories',
-    'products',
-    'customers',
-    'customerPayments',
-    'shifts',
-    'sales',
-    'inventoryMovements',
-    'cashMovements',
-    'auditLogs',
-  ];
-  if (!state || typeof state !== 'object') {
-    throw new AppError('INVALID_BACKUP', 'El respaldo no contiene un estado válido.');
+function memoryEncryptionContext(exportedAt: string): BackupEncryptionContext {
+  return {
+    format: FORMAT,
+    context: 'memory',
+    exportedAt,
+  };
+}
+
+function parseState(value: unknown): InMemoryStateSnapshot {
+  const parsed = inMemoryStateSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new AppError(
+      'INVALID_BACKUP',
+      'El respaldo contiene entidades, fechas o importes inválidos.',
+    );
   }
-  for (const key of arrays) {
-    if (!Array.isArray(state[key])) {
-      throw new AppError('INVALID_BACKUP', `El respaldo no contiene la colección "${key}".`);
-    }
+  if (!parsed.data.users.some((user) => user.role === 'ADMIN' && user.active)) {
+    throw new AppError('INVALID_BACKUP', 'El respaldo no contiene un administrador activo.');
   }
-  if (!state.settings || typeof state.settings.businessName !== 'string') {
-    throw new AppError('INVALID_BACKUP', 'El respaldo no contiene la configuración del negocio.');
+  return parsed.data;
+}
+
+function parseBackupEnvelope(content: string, fileName: string): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content, revive);
+  } catch {
+    throw new AppError('INVALID_BACKUP', 'El archivo no es un JSON válido.', { fileName });
   }
-  if (typeof state.nextFolio !== 'number' || state.nextFolio < 1) {
-    throw new AppError('INVALID_BACKUP', 'El respaldo contiene un folio inválido.');
-  }
+  return parsed;
 }
 
 /**
- * Demo backup: serializes the whole in-memory snapshot as JSON so the browser
- * build can export and restore without Tauri. A native adapter will copy
- * `cajati.sqlite` after `PRAGMA integrity_check` instead.
+ * Demo backup: serializes the whole in-memory snapshot as encrypted JSON so
+ * demo mode can export/restore without Tauri. Legacy v1 plaintext demo files
+ * remain restorable. In Tauri, `TauriBackupService` handles the verified
+ * native snapshot of `cajati.sqlite`.
  */
 export class InMemoryBackupService implements BackupService {
   constructor(
@@ -70,42 +94,100 @@ export class InMemoryBackupService implements BackupService {
   ) {}
 
   describe(): string {
-    return 'Respaldo JSON del estado en memoria (demostración web).';
+    return 'Respaldo cifrado del estado en memoria (demostración web).';
   }
 
-  async create(): Promise<BackupFile> {
+  async create(passphrase: string): Promise<BackupFile> {
+    assertBackupPassphrase(passphrase);
     const exportedAt = this.now();
-    const envelope: BackupEnvelope = {
+    const exportedAtIso = exportedAt.toISOString();
+    const plaintext = encoder.encode(JSON.stringify(this.database.state));
+    const encrypted = await encryptBackupPayload(
+      plaintext,
+      passphrase,
+      memoryEncryptionContext(exportedAtIso),
+    );
+    const envelope: EncryptedBackupEnvelope = {
       format: FORMAT,
-      version: VERSION,
-      exportedAt: exportedAt.toISOString(),
-      state: this.database.state,
+      version: ENCRYPTED_VERSION,
+      exportedAt: exportedAtIso,
+      encrypted,
     };
     return {
-      fileName: `cajati-pos-${exportedAt.toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`,
+      fileName: `cajati-pos-${exportedAtIso.slice(0, 19).replace(/[:T]/g, '-')}.json`,
       mimeType: 'application/json',
       content: JSON.stringify(envelope, null, 2),
     };
   }
 
-  async restore(fileName: string, content: string): Promise<BackupRestoreResult> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(content, revive);
-    } catch {
-      throw new AppError('INVALID_BACKUP', 'El archivo no es un JSON válido.', { fileName });
-    }
-
-    const envelope = parsed as Partial<BackupEnvelope> | null;
-    if (!envelope || envelope.format !== FORMAT || envelope.version !== VERSION) {
+  async restore(
+    fileName: string,
+    content: string,
+    passphrase?: string,
+  ): Promise<BackupRestoreResult> {
+    const parsed = parseBackupEnvelope(content, fileName);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new AppError('INVALID_BACKUP', 'El archivo no es un respaldo de CajaTi POS.', {
         fileName,
       });
     }
-    assertState(envelope.state);
+    const envelope = parsed as Record<string, unknown>;
+    if (envelope.format !== FORMAT) {
+      throw new AppError('INVALID_BACKUP', 'El archivo no es un respaldo de CajaTi POS.', {
+        fileName,
+      });
+    }
+
+    let rawState: unknown;
+    if (envelope.version === LEGACY_VERSION) {
+      rawState = (envelope as unknown as LegacyBackupEnvelope).state;
+    } else if (envelope.version === ENCRYPTED_VERSION) {
+      const exportedAt =
+        typeof envelope.exportedAt === 'string' && envelope.exportedAt.length <= 64
+          ? envelope.exportedAt
+          : null;
+      const encrypted = parseEncryptedBackupPayload(envelope.encrypted);
+      if (
+        !exportedAt ||
+        Number.isNaN(new Date(exportedAt).getTime()) ||
+        !encrypted
+      ) {
+        throw new AppError('INVALID_BACKUP', 'El archivo no es un respaldo de CajaTi POS.', {
+          fileName,
+        });
+      }
+      let plaintext: Uint8Array;
+      try {
+        plaintext = await decryptBackupPayload(
+          encrypted,
+          passphrase,
+          memoryEncryptionContext(exportedAt),
+        );
+      } catch (caught) {
+        if (caught instanceof AppError) {
+          throw caught;
+        }
+        throw new AppError('INVALID_BACKUP_PASSPHRASE', 'No fue posible descifrar el respaldo.', {
+          fileName,
+        });
+      }
+      try {
+        rawState = JSON.parse(decoder.decode(plaintext), revive);
+      } catch {
+        throw new AppError('INVALID_BACKUP', 'El contenido del respaldo está dañado.', {
+          fileName,
+        });
+      }
+    } else {
+      throw new AppError('INVALID_BACKUP', 'El archivo no es un respaldo de CajaTi POS.', {
+        fileName,
+      });
+    }
+
+    const state = parseState(rawState);
 
     try {
-      this.database.replaceState(envelope.state);
+      this.database.replaceState(state);
     } catch {
       throw new AppError('BACKUP_RESTORE_FAILED', 'No fue posible restaurar el respaldo.', {
         fileName,
@@ -113,10 +195,10 @@ export class InMemoryBackupService implements BackupService {
     }
 
     const restoredAt = this.now();
-    const state = this.database.state;
+    const current = this.database.state;
     return {
       restoredAt,
-      summary: `${state.products.length} productos, ${state.customers.length} clientes, ${state.sales.length} ventas.`,
+      summary: `${current.products.length} productos, ${current.customers.length} clientes, ${current.sales.length} ventas.`,
     };
   }
 }

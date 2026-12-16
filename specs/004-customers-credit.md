@@ -2,6 +2,10 @@
 
 - **Estado:** Implementado (MVP v0.2), pendiente de aprobación formal.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
+- **Revisión:** 2026-12-16 — nota de estado: persistencia SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de cierre de riesgos: `CompleteSale` rechaza cliente inactivo en venta con porción a crédito (`CUSTOMER_INACTIVE`) y `ListCustomerPayments` exige `actorUserId` con usuario activo (`ALL_ROLES`); respaldo SQLite verificado también en web OPFS, respaldo demo validado con Zod completo y sesión de UI sanitizada; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de smoke real: verificado en navegador Chromium con SQLite Wasm y OPFS que los datos persisten tras recargar y que respaldo/restauración revierte cambios y refresca sesión/turno; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `customers` (Clientes y Fiado / Créditos Locales).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 4 (RF-04.1, RF-04.2).
 - **Depende de:** Módulo 1 (venta a crédito actualiza deuda), Módulo 3 (abonos en efectivo se
@@ -153,6 +157,7 @@ const customerPaymentSchema = z.object({
 });
 
 const listCustomerPaymentsSchema = z.object({
+  actorUserId: z.string().trim().min(1).max(64),
   customerId: z.string().trim().min(1).max(64),
 });
 ```
@@ -166,11 +171,11 @@ const listCustomerPaymentsSchema = z.object({
 - **Baja con adeudo:** `DeactivateCustomer` rechaza con `CUSTOMER_HAS_DEBT` si
   `currentDebtCents > 0`; no existe borrado físico.
 - **Venta a crédito:** `CompleteSale` exige `customerId` cuando hay pagos `CREDIT`
-  (`CREDIT_REQUIRES_CUSTOMER`), que el cliente exista (`CUSTOMER_NOT_FOUND`) y
+  (`CREDIT_REQUIRES_CUSTOMER`), que el cliente exista (`CUSTOMER_NOT_FOUND`), esté activo
+  (`CUSTOMER_INACTIVE`, solo cuando hay porción a crédito) y
   `currentDebtCents + creditCents <= creditLimitCents` (`CREDIT_LIMIT_EXCEEDED`); al confirmar
-  la venta suma la deuda con `customers.addDebt` dentro de la misma transacción. Si el cliente
-  está inactivo, el flujo de venta no tiene una validación específica de `CUSTOMER_INACTIVE`;
-  el POS solo lista clientes activos.
+  la venta suma la deuda con `customers.addDebt` dentro de la misma transacción. Una venta
+  totalmente en efectivo con un cliente inactivo seleccionado no se bloquea por esta regla.
 - **Abonos:**
   - Usuario existente y activo (`USER_NOT_FOUND` / `USER_INACTIVE`); cliente existente y activo
     (`CUSTOMER_NOT_FOUND` / `CUSTOMER_INACTIVE`).
@@ -186,8 +191,10 @@ const listCustomerPaymentsSchema = z.object({
     `Abono de ${customer.name}` y `syncStatus = 'PENDING'`. El depósito incrementa el efectivo
     esperado del turno según `specs/001-pos-checkout.md` / `002-cash-shifts.md`.
   - Se audita `CUSTOMER_PAYMENT` con `paymentId`, `amountCents`, `method` y `shiftId`.
-- **Historial:** `listPayments(customerId)` devuelve los abonos del cliente ordenados por
-  `createdAt` descendente (el más reciente primero).
+- **Historial:** `ListCustomerPayments` exige `actorUserId` (Zod), relee al actor dentro de la
+  unidad de trabajo y exige que exista, esté activo y tenga cualquier rol válido (`ALL_ROLES`,
+  según `specs/005`); luego `listPayments(customerId)` devuelve los abonos del cliente ordenados
+  por `createdAt` descendente (el más reciente primero).
 - **Datos fiscales:** RFC se guarda en mayúsculas; cadenas vacías se almacenan como `null`;
   todos los importes son enteros en centavos.
 
@@ -221,8 +228,9 @@ const listCustomerPaymentsSchema = z.object({
 
 ### 6.3 Historial
 
-1. El botón de historial llama `ListCustomerPayments` y muestra método, referencia, fecha e
-   importe (`+ $…`) en un modal; si no hay abonos muestra "Sin abonos registrados".
+1. El botón de historial llama `ListCustomerPayments` con `actorUserId` del usuario de la sesión
+   y `customerId`, y muestra método, referencia, fecha e importe (`+ $…`) en un modal; si no hay
+   abonos muestra "Sin abonos registrados".
 
 ### 6.4 Venta a crédito desde Caja
 
@@ -356,7 +364,7 @@ Y no se registra venta ni deuda
 | Código | Causa |
 | --- | --- |
 | `CUSTOMER_NOT_FOUND` | Cliente inexistente en edición, abono o venta a crédito |
-| `CUSTOMER_INACTIVE` | Cliente dado de baja en abono |
+| `CUSTOMER_INACTIVE` | Cliente dado de baja en abono o en venta con porción a crédito |
 | `INVALID_CREDIT_LIMIT` | Nuevo límite menor que la deuda actual |
 | `CUSTOMER_HAS_DEBT` | Baja de cliente con saldo pendiente |
 | `CUSTOMER_PAYMENT_EXCEEDS_DEBT` | Abono mayor al saldo pendiente |
@@ -383,8 +391,11 @@ rechaza Zod antes de la transacción.
   efectivo) se actualizan en la misma unidad de trabajo.
 - En memoria el rollback es atómico por snapshot. El adaptador Drizzle implementa los contratos y
   se apoya en la sesión transaccional nativa de `specs/001-pos-checkout.md` (`BEGIN IMMEDIATE` en
-  una conexión dedicada); la compilación nativa sigue sin verificar en este entorno y la UI usa
-  `InMemoryDatabase` con seed demo.
+  una conexión dedicada del pool Rust único), verificada 2026-12-16 con `cargo test --lib` (14
+  pruebas), build Tauri debug y arranque del ejecutable con base nueva íntegra.
+- Actualización 2026-12-16: la UI ya consume el adaptador Drizzle mediante `bootstrapApp()`:
+  SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y seed en memoria solo con `?demo=1` (o
+  fallback `:memory:` con aviso si falta OPFS).
 
 ---
 
@@ -401,11 +412,15 @@ rechaza Zod antes de la transacción.
   - Rechazo de abonos que exceden deuda, sin turno abierto para efectivo y con turno ajeno.
   - Abonos con tarjeta/transferencia no requieren turno ni generan movimiento de caja.
   - Validación de método de abono (no `CREDIT`) y usuario activo.
-  - Historial ordenado del más reciente al más antiguo.
+  - Historial ordenado del más reciente al más antiguo; autorizado para cualquier rol activo y
+    rechazo de actores inexistentes, inactivos o con rol inválido, además de `actorUserId` vacío.
+  - Venta a crédito con cliente inactivo rechazada con `CUSTOMER_INACTIVE` sin crear venta ni
+    deuda; venta en efectivo con ese mismo cliente permitida.
 - Flujos de venta a crédito y actualización/rollback de deuda cubiertos en
   `src/core/use-cases/checkout/complete-sale.test.ts`.
-- Suite completa: **95 pruebas en verde** en 10 archivos (`npm test`), `npx tsc --noEmit` y
-  `npm run build` limpios.
+- Suite completa (actualización 2026-12-16): **148 pruebas en verde** en 20 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit` y `npm run build`
+  limpios.
 
 ---
 
@@ -414,16 +429,18 @@ rechaza Zod antes de la transacción.
 1. **Sin comprobante impreso de abono.** RF-04.2 menciona emisión de comprobante de abono; el
    dominio registra el pago y la UI muestra el historial, pero no existe ticket imprimible ni
    envío al cliente.
-2. **Atomicidad SQLite nativa sin verificar en ejecución.** Misma sesión transaccional de
-   `specs/001-pos-checkout.md` que el checkout: falta `cargo check`/`npm run tauri dev`; la UI demo
-   usa persistencia en memoria y pierde datos al recargar.
-3. **Cliente inactivo en venta a crédito.** El POS solo carga clientes activos, pero
-   `CompleteSale` no revalida `customer.active`; un cliente desactivado por otra vía podría
-   recibir crédito si se invoca el caso de uso con su ID. Se recomienda agregar la validación en
-   una tarea futura.
+2. **Atomicidad SQLite nativa verificada en ejecución.** Misma sesión transaccional de
+   `specs/001-pos-checkout.md` que el checkout: verificado 2026-12-16 con `cargo test --lib`
+   (14 pruebas), build Tauri debug y arranque del ejecutable con base nueva en WAL e
+   `integrity_check = ok`. La UI usa SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y
+   memoria solo con `?demo=1` (o fallback `:memory:` con aviso).
+3. **Cliente inactivo en venta a crédito (resuelto 2026-12-16).** `CompleteSale` valida
+   `customer.active` dentro del bloque de crédito y rechaza con `CUSTOMER_INACTIVE` antes de
+   escribir; la UI sigue listando solo clientes activos para la selección.
 4. **Sin reactivación de clientes.** La baja lógica es terminal desde la UI y no existe caso de
    uso de reactivación.
 5. **Datos fiscales sin CFDI.** RFC/régimen/CP se almacenan y validan para preparación de CFDI
    4.0, pero no hay facturación, complemento de pago ni cancelación fiscal.
-6. **Historial sin control de rol.** `ListCustomerPayments` es de consulta y no valida actor;
-   cualquier usuario con acceso a la UI puede ver el historial de abonos de un cliente.
+6. **Historial autorizado (resuelto 2026-12-16).** `ListCustomerPayments` exige `actorUserId` y
+   valida un usuario activo de cualquier rol (`ALL_ROLES`), conforme a `specs/005`; la UI envía el
+   identificador del usuario de la sesión sanitizada.
