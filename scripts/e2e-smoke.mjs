@@ -256,8 +256,12 @@ async function main() {
     await page.getByRole('button', { name: `Agregar ${PRODUCT_NAME} al ticket` }).click();
     await page.getByRole('button', { name: `Aplicar descuento manual a ${PRODUCT_NAME}` }).click();
     await page.getByLabel(`Descuento para ${PRODUCT_NAME}`).fill('2.50');
-    await page.getByRole('button', { name: 'Aplicar', exact: true }).click();
-    await page.getByText(`Descuento manual −`).first().waitFor();
+    await page
+      .getByRole('listitem')
+      .filter({ hasText: PRODUCT_NAME })
+      .getByRole('button', { name: 'Aplicar', exact: true })
+      .click();
+    await page.getByText('Descuento manual', { exact: true }).first().waitFor();
     await page.getByRole('button', { name: /Cobrar/ }).click();
     const paymentDialog = page.getByRole('dialog');
     await paymentDialog.getByRole('heading', { name: /17\.50/ }).waitFor();
@@ -288,40 +292,167 @@ async function main() {
     await receiptDialog.waitFor({ state: 'hidden' });
     log('Venta con descuento manual completada y ticket generado');
 
-    // 6. Create an encrypted backup and validate its envelope.
+    // 5b. Second sale using a predefined 10% global discount.
+    await page.getByRole('button', { name: `Agregar ${PRODUCT_NAME} al ticket` }).click();
+    await page.getByRole('button', { name: 'Aplicar 10% de descuento global' }).click();
+    await page.getByText('Descuento global', { exact: true }).first().waitFor();
+    await page.getByRole('button', { name: /Cobrar/ }).click();
+    const globalPaymentDialog = page.getByRole('dialog');
+    await globalPaymentDialog.getByRole('heading', { name: /18\.00/ }).waitFor();
+    await globalPaymentDialog.locator('select').first().selectOption({
+      label: `${SUPERVISOR_NAME} (Supervisor)`,
+    });
+    await globalPaymentDialog.getByLabel('PIN del autorizador', { exact: true }).fill(SUPERVISOR_PIN);
+    await globalPaymentDialog.getByRole('button', { name: 'Confirmar cobro' }).click();
+    const globalReceiptDialog = page.getByRole('dialog');
+    await globalReceiptDialog
+      .getByRole('button', { name: 'Nueva venta' })
+      .waitFor({ state: 'visible', timeout: 30_000 });
+    const globalReceiptText = await globalReceiptDialog.innerText();
+    if (!/18\.00/.test(globalReceiptText) || !/Descuento/i.test(globalReceiptText)) {
+      throw new Error(`El ticket no refleja el descuento global: ${globalReceiptText.slice(0, 400)}`);
+    }
+    await globalReceiptDialog.getByRole('button', { name: 'Nueva venta' }).click();
+    await globalReceiptDialog.waitFor({ state: 'hidden' });
+    log('Venta con descuento global predefinido (10%) completada');
+
+    // 5c. Cancel the global-discount sale from the shift UI with supervisor PIN.
+    await clickNav(page, 'Turnos');
+    await page.getByRole('button', { name: 'Ventas del turno', exact: true }).click();
+    let salesDialog = page.getByRole('dialog');
+    await salesDialog.getByRole('heading', { name: 'Ventas del turno' }).waitFor();
+    const saleToCancel = salesDialog.locator('li').filter({ hasText: '18.00' });
+    await saleToCancel.getByRole('button', { name: /Cancelar venta/ }).click();
+    await salesDialog.getByLabel('Motivo de cancelación').fill('Venta de prueba E2E');
+    await salesDialog
+      .getByLabel('Supervisor que autoriza')
+      .selectOption({ label: `${SUPERVISOR_NAME} (Supervisor)` });
+    await salesDialog.getByLabel('PIN del autorizador').fill(SUPERVISOR_PIN);
+    await salesDialog.getByRole('button', { name: 'Confirmar cancelación' }).click();
+    await salesDialog.waitFor({ state: 'hidden', timeout: 30_000 });
+    await page.getByText(/Venta #\d+ cancelada\./).waitFor({ state: 'visible' });
+    await page.getByText('Cancelación de venta', { exact: true }).first().waitFor();
+    const shiftTextAfterCancel = await page.locator('main').innerText();
+    if (!/517\.50/.test(shiftTextAfterCancel)) {
+      throw new Error('El efectivo esperado no reflejó la cancelación de la venta.');
+    }
+
+    await page.getByRole('button', { name: 'Ventas del turno', exact: true }).click();
+    salesDialog = page.getByRole('dialog');
+    await salesDialog.getByRole('heading', { name: 'Ventas del turno' }).waitFor();
+    const cancelledSaleRow = salesDialog.locator('li').filter({ hasText: '18.00' });
+    await cancelledSaleRow.getByText('Cancelada', { exact: true }).waitFor();
+    if (!(await cancelledSaleRow.innerText()).includes('Venta de prueba E2E')) {
+      throw new Error('La venta cancelada no muestra el motivo capturado.');
+    }
+    await salesDialog.getByRole('button', { name: 'Cerrar ventas del turno' }).click();
+    await salesDialog.waitFor({ state: 'hidden' });
+
+    await clickNav(page, 'Inventario');
+    await page
+      .locator('tbody tr')
+      .filter({ hasText: PRODUCT_NAME })
+      .filter({ hasText: '9' })
+      .waitFor();
+    log('Cancelación total con PIN devolvió stock y actualizó efectivo esperado');
+
+    // 6. Create an encrypted backup with detached .sig and validate both files.
     await clickNav(page, 'Ajustes');
     await page
       .getByLabel('Contraseña del respaldo', { exact: true })
       .fill(BACKUP_PASSPHRASE);
     await page.getByLabel('Confirmar contraseña', { exact: true }).fill(BACKUP_PASSPHRASE);
-    const [download] = await Promise.all([
-      page.waitForEvent('download', { timeout: 30_000 }),
-      page.getByRole('button', { name: 'Descargar respaldo' }).click(),
-    ]);
-    const backupPath = path.join(downloadsDir, download.suggestedFilename());
-    await download.saveAs(backupPath);
+    const backupDownloads = [];
+    const collectDownload = (download) => backupDownloads.push(download);
+    page.on('download', collectDownload);
+    await page.getByRole('button', { name: 'Descargar respaldo' }).click();
+    const downloadDeadline = Date.now() + 30_000;
+    while (backupDownloads.length < 2 && Date.now() < downloadDeadline) {
+      await page.waitForTimeout(100);
+    }
+    page.off('download', collectDownload);
+    if (backupDownloads.length !== 2) {
+      throw new Error(`Se esperaban 2 descargas (.json y .json.sig), se recibieron ${backupDownloads.length}.`);
+    }
+    const downloadedFiles = [];
+    for (const download of backupDownloads) {
+      const filePath = path.join(downloadsDir, download.suggestedFilename());
+      await download.saveAs(filePath);
+      downloadedFiles.push({ name: download.suggestedFilename(), path: filePath });
+    }
+    const backupDownload = downloadedFiles.find(
+      (file) => file.name.endsWith('.json') && !file.name.endsWith('.sig'),
+    );
+    const signatureDownload = downloadedFiles.find((file) => file.name.endsWith('.json.sig'));
+    if (!backupDownload || !signatureDownload) {
+      throw new Error(`Descargas inesperadas: ${JSON.stringify(downloadedFiles)}`);
+    }
+    const backupPath = backupDownload.path;
+    const signaturePath = signatureDownload.path;
     const backupContent = await fs.readFile(backupPath, 'utf8');
+    const signatureContent = await fs.readFile(signaturePath, 'utf8');
     const envelope = JSON.parse(backupContent);
+    const passphraseWrap = envelope.encrypted?.passphraseWrap;
+    const recoveryWrap = envelope.encrypted?.recoveryWrap;
     if (
       envelope.format !== 'cajati-pos-sqlite-backup' ||
-      envelope.version !== 2 ||
+      envelope.version !== 3 ||
       envelope.encrypted?.cipher !== 'AES-256-GCM' ||
       envelope.encrypted?.kdf !== 'PBKDF2-HMAC-SHA256' ||
       envelope.encrypted?.iterations !== 600_000 ||
-      typeof envelope.encrypted?.salt !== 'string' ||
       typeof envelope.encrypted?.iv !== 'string' ||
       typeof envelope.encrypted?.ciphertext !== 'string' ||
-      envelope.encrypted.ciphertext.length < 32
+      envelope.encrypted.ciphertext.length < 32 ||
+      passphraseWrap?.kdf !== 'PBKDF2-HMAC-SHA256' ||
+      passphraseWrap?.iterations !== 600_000 ||
+      typeof passphraseWrap?.salt !== 'string' ||
+      typeof passphraseWrap?.iv !== 'string' ||
+      typeof passphraseWrap?.wrappedKey !== 'string' ||
+      recoveryWrap?.kdf !== 'PBKDF2-HMAC-SHA256' ||
+      recoveryWrap?.iterations !== 600_000 ||
+      typeof recoveryWrap?.salt !== 'string' ||
+      typeof recoveryWrap?.iv !== 'string' ||
+      typeof recoveryWrap?.wrappedKey !== 'string' ||
+      passphraseWrap?.salt === recoveryWrap?.salt
     ) {
-      throw new Error(`Sobre de respaldo inválido: ${backupContent.slice(0, 300)}`);
+      throw new Error(`Sobre de respaldo v3 inválido: ${backupContent.slice(0, 300)}`);
     }
-    for (const forbidden of [BACKUP_PASSPHRASE, PRODUCT_NAME, SUPERVISOR_NAME, ADMIN_NAME]) {
-      if (backupContent.includes(forbidden)) {
-        throw new Error(`El respaldo cifrado filtra texto plano: ${forbidden}`);
-      }
+    const signature = JSON.parse(signatureContent);
+    if (
+      signature.format !== 'cajati-pos-backup-signature' ||
+      signature.version !== 2 ||
+      signature.algorithm !== 'Ed25519' ||
+      typeof signature.publicKey !== 'string' ||
+      typeof signature.fingerprint !== 'string' ||
+      typeof signature.contentSha256 !== 'string' ||
+      typeof signature.signature !== 'string' ||
+      typeof signature.signedAt !== 'string' ||
+      Number.isNaN(new Date(signature.signedAt).getTime())
+    ) {
+      throw new Error(`Firma de respaldo Ed25519 inválida: ${signatureContent.slice(0, 300)}`);
     }
     await page.getByText(/Respaldo cifrado descargado/).waitFor({ state: 'visible' });
-    log(`Respaldo v2 cifrado descargado: ${download.suggestedFilename()} (${backupContent.length} bytes)`);
+    const recoveryCode = (
+      await page.locator('[aria-label="Código de recuperación generado"]').innerText()
+    ).trim();
+    if (!/^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){7}$/.test(recoveryCode)) {
+      throw new Error(`Código de recuperación con formato inesperado: ${recoveryCode}`);
+    }
+    for (const forbidden of [
+      BACKUP_PASSPHRASE,
+      recoveryCode,
+      recoveryCode.replaceAll('-', ''),
+      PRODUCT_NAME,
+      SUPERVISOR_NAME,
+      ADMIN_NAME,
+    ]) {
+      if (backupContent.includes(forbidden) || signatureContent.includes(forbidden)) {
+        throw new Error(`El respaldo o su firma filtran texto plano: ${forbidden}`);
+      }
+    }
+    log(
+      `Respaldo v3 cifrado, código de recuperación y firma .sig Ed25519 descargados: ${backupDownload.name} (${backupContent.length} bytes), ${signatureDownload.name}`,
+    );
 
     // 7. Mutate state, then verify wrong password / missing passphrase / tampered file are rejected.
     await clickNav(page, 'Inventario');
@@ -350,6 +481,9 @@ async function main() {
     const restorePassphrase = page.getByLabel('Contraseña del respaldo (si está cifrado)', {
       exact: true,
     });
+    const restoreRecoveryCode = page.getByLabel('Código de recuperación (si no usas contraseña)', {
+      exact: true,
+    });
 
     // 7a. Tampered ciphertext + correct passphrase.
     await restorePassphrase.fill(BACKUP_PASSPHRASE);
@@ -359,13 +493,16 @@ async function main() {
     await waitForAlertText(page, 'La contraseña no es correcta o el respaldo fue alterado.');
     log('Respaldo alterado rechazado');
 
-    // 7b. Missing passphrase on an encrypted backup.
+    // 7b. Missing passphrase/recovery code on an encrypted backup.
     await restorePassphrase.fill('');
     await acceptNextDialog(page);
     await resetFileInput(page);
     await fileInput.setInputFiles(backupPath);
-    await waitForAlertText(page, 'Este respaldo está protegido con contraseña.');
-    log('Contraseña ausente rechazada');
+    await waitForAlertText(
+      page,
+      'Este respaldo está protegido: ingresa la contraseña o el código de recuperación.',
+    );
+    log('Contraseña y código ausentes rechazados');
 
     // 7c. Wrong passphrase.
     await restorePassphrase.fill(WRONG_PASSPHRASE);
@@ -375,24 +512,54 @@ async function main() {
     await waitForAlertText(page, 'La contraseña no es correcta o el respaldo fue alterado.');
     log('Contraseña incorrecta rechazada');
 
+    // 7d. Wrong recovery code.
+    await restorePassphrase.fill('');
+    await restoreRecoveryCode.fill('AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH');
+    await acceptNextDialog(page);
+    await resetFileInput(page);
+    await fileInput.setInputFiles(backupPath);
+    await waitForAlertText(
+      page,
+      'El código de recuperación no es correcto o el respaldo fue alterado.',
+    );
+    log('Código de recuperación incorrecto rechazado');
+
+    // 7e. Selecting the .sig and uploading a tampered backup must fail verification.
+    const [signatureChooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Seleccionar firma (.sig)' }).click(),
+    ]);
+    await signatureChooser.setFiles(signaturePath);
+    await page.getByRole('button', { name: signatureDownload.name }).waitFor();
+    await restorePassphrase.fill('');
+    await restoreRecoveryCode.fill(recoveryCode);
+    await acceptNextDialog(page);
+    await resetFileInput(page);
+    await fileInput.setInputFiles(tamperedPath);
+    await waitForAlertText(page, 'La firma del respaldo no es válida o no corresponde al archivo.');
+    log('Firma separada Ed25519 rechazó respaldo alterado');
+
     // State must remain unchanged after every rejected restore.
     await clickNav(page, 'Inventario');
     await page.locator('tbody tr').filter({ hasText: PRODUCT_NAME }).waitFor();
     await page.locator('tbody tr').filter({ hasText: TEMP_PRODUCT_NAME }).waitFor();
     log('Estado intacto tras restauraciones rechazadas');
 
-    // 8. Successful restore replaces the database with the encrypted backup.
+    // 8. Successful restore using the recovery code (with selected .sig) replaces the database.
     await clickNav(page, 'Ajustes');
     await page
       .getByLabel('Contraseña del respaldo (si está cifrado)', { exact: true })
-      .fill(BACKUP_PASSPHRASE);
+      .fill('');
+    await page
+      .getByLabel('Código de recuperación (si no usas contraseña)', { exact: true })
+      .fill(recoveryCode.replaceAll('-', '').toLowerCase());
     await acceptNextDialog(page);
     await resetFileInput(page);
     await page.locator('input[type="file"]').setInputFiles(backupPath);
     await page
-      .getByText(/1 productos, 0 clientes, 1 ventas\./)
+      .getByText(/1 productos, 0 clientes, 2 ventas\./)
       .waitFor({ state: 'visible', timeout: 30_000 });
-    log('Respaldo cifrado restaurado correctamente');
+    log('Respaldo v3 restaurado con código de recuperación y firma .sig verificada');
 
     await clickNav(page, 'Inventario');
     await page.locator('tbody tr').filter({ hasText: PRODUCT_NAME }).waitFor();
@@ -422,11 +589,22 @@ async function main() {
 
     await clickNav(page, 'Turnos');
     await page.getByRole('heading', { name: 'Turno actual' }).waitFor({ state: 'visible' });
+    await page.getByText('Cancelación de venta', { exact: true }).waitFor({ state: 'visible' });
     const shiftText = await page.locator('main').innerText();
     if (!/Ventas del turno/i.test(shiftText) || !/Turno actual/i.test(shiftText)) {
       throw new Error('La página de turnos no cargó el resumen persistido.');
     }
-    log('Resumen del turno persistido tras recarga');
+    await page.getByRole('button', { name: 'Ventas del turno', exact: true }).click();
+    const persistedSalesDialog = page.getByRole('dialog');
+    await persistedSalesDialog.getByRole('heading', { name: 'Ventas del turno' }).waitFor();
+    await persistedSalesDialog
+      .locator('li')
+      .filter({ hasText: '18.00' })
+      .getByText('Cancelada', { exact: true })
+      .waitFor();
+    await persistedSalesDialog.getByRole('button', { name: 'Cerrar ventas del turno' }).click();
+    await persistedSalesDialog.waitFor({ state: 'hidden' });
+    log('Resumen del turno y venta cancelada persistidos tras recarga');
 
     if (pageErrors.length > 0) {
       throw new Error(`Errores de página durante E2E:\n${pageErrors.join('\n')}`);

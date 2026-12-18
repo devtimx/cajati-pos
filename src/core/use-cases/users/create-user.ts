@@ -2,6 +2,7 @@ import type { User } from '../../domain/entities';
 import { AppError } from '../../domain/errors';
 import { assertRole } from '../../domain/authorization';
 import { assertValidPinFormat } from '../../domain/pin';
+import { assertValidPasswordFormat } from '../../domain/password';
 import type { CheckoutUnitOfWork } from '../../ports/repositories';
 import type { PinHasher } from '../../ports/security';
 import type { Clock, IdGenerator } from '../../ports/system';
@@ -20,7 +21,14 @@ export class CreateUser {
   async execute(rawRequest: CreateUserRequest): Promise<User> {
     const input = createUserSchema.parse(rawRequest);
     assertValidPinFormat(input.pin);
+    if (input.password !== undefined) {
+      assertValidPasswordFormat(input.password);
+    }
     const pinHash = await this.dependencies.pinHasher.hash(input.pin);
+    const passwordHash =
+      input.password !== undefined
+        ? await this.dependencies.pinHasher.hash(input.password)
+        : null;
 
     return this.dependencies.unitOfWork.run(async (repositories) => {
       const actor = await repositories.users.findById(input.actorUserId);
@@ -44,6 +52,7 @@ export class CreateUser {
         role: input.role,
         active: true,
         pinHash,
+        passwordHash,
         failedPinAttempts: 0,
         lockedUntil: null,
       };

@@ -1,6 +1,6 @@
 import { Check, Printer, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { ProductUnit, Sale } from '../../core/domain/entities';
+import type { Sale } from '../../core/domain/entities';
 import { formatCents } from '../../core/domain/money';
 import { appContainer } from '../composition-root';
 import { formatDateTime, formatQuantity, paymentMethodLabel, unitLabel } from '../lib/format';
@@ -13,23 +13,10 @@ interface ReceiptModalProps {
 
 export function ReceiptModal({ sale, onClose }: ReceiptModalProps) {
   const settings = useSettingsStore((state) => state.settings);
-  // Sale lines do not persist a unit snapshot yet; resolve the product unit for
-  // display so bulk-weight lines do not print as "pza".
-  const [unitsByProduct, setUnitsByProduct] = useState<Record<string, ProductUnit>>({});
   const [cashierName, setCashierName] = useState<string>('');
 
   useEffect(() => {
     let active = true;
-    appContainer.products
-      .search()
-      .then((products) => {
-        if (active) {
-          setUnitsByProduct(
-            Object.fromEntries(products.map((product) => [product.id, product.unit])),
-          );
-        }
-      })
-      .catch(() => undefined);
     appContainer.users
       .findById(sale.userId)
       .then((user) => {
@@ -113,7 +100,7 @@ export function ReceiptModal({ sale, onClose }: ReceiptModalProps) {
                     <span className="tabular shrink-0 font-bold">{formatCents(line.totalCents)}</span>
                   </div>
                   <div className="tabular text-[10px] text-slate-500">
-                    {formatQuantity(line.quantity)} {unitLabel(unitsByProduct[line.productId] ?? 'PIECE')} × {formatCents(line.unitPriceCents)}
+                    {formatQuantity(line.quantity)} {unitLabel(line.unit)} × {formatCents(line.unitPriceCents)}
                   </div>
                 </div>
               ))}

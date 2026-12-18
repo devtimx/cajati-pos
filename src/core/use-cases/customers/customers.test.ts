@@ -8,6 +8,7 @@ import { GetShiftSummary } from '../shifts/get-shift-summary';
 import { CreateCustomer } from './create-customer';
 import { DeactivateCustomer } from './deactivate-customer';
 import { ListCustomerPayments, RegisterCustomerPayment } from './register-customer-payment';
+import { ReactivateCustomer } from './reactivate-customer';
 import { UpdateCustomer } from './update-customer';
 
 const FIXED_DATE = new Date('2026-12-15T12:00:00.000Z');
@@ -33,6 +34,7 @@ describe('customers and store credit (fiado)', () => {
   let createCustomer: CreateCustomer;
   let updateCustomer: UpdateCustomer;
   let deactivateCustomer: DeactivateCustomer;
+  let reactivateCustomer: ReactivateCustomer;
   let registerPayment: RegisterCustomerPayment;
   let listPayments: ListCustomerPayments;
   let checkout: CompleteSale;
@@ -57,6 +59,7 @@ describe('customers and store credit (fiado)', () => {
     createCustomer = new CreateCustomer({ unitOfWork: database, clock, idGenerator });
     updateCustomer = new UpdateCustomer({ unitOfWork: database, clock, idGenerator });
     deactivateCustomer = new DeactivateCustomer({ unitOfWork: database, clock, idGenerator });
+    reactivateCustomer = new ReactivateCustomer({ unitOfWork: database, clock, idGenerator });
     registerPayment = new RegisterCustomerPayment({ unitOfWork: database, clock, idGenerator });
     listPayments = new ListCustomerPayments(database);
     checkout = new CompleteSale({
@@ -174,6 +177,23 @@ describe('customers and store credit (fiado)', () => {
         method: 'CARD',
       }),
     ).rejects.toMatchObject({ code: 'CUSTOMER_INACTIVE' });
+
+    await expect(
+      reactivateCustomer.execute({ actorUserId: 'user-ana', customerId: CUSTOMER_ID }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    await expect(
+      reactivateCustomer.execute({ actorUserId: 'user-admin', customerId: 'customer-inexistente' }),
+    ).rejects.toMatchObject({ code: 'CUSTOMER_NOT_FOUND' });
+
+    const reactivated = await reactivateCustomer.execute({
+      actorUserId: 'user-sofia',
+      customerId: CUSTOMER_ID,
+    });
+    expect(reactivated.active).toBe(true);
+    expect((await database.repositories.customers.list()).some((c) => c.id === CUSTOMER_ID)).toBe(
+      true,
+    );
+    expect(database.state.auditLogs.at(-1)?.action).toBe('CUSTOMER_REACTIVATE');
   });
 
   describe('abonos', () => {

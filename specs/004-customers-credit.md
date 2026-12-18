@@ -6,6 +6,9 @@
 - **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de cierre de riesgos: `CompleteSale` rechaza cliente inactivo en venta con porción a crédito (`CUSTOMER_INACTIVE`) y `ListCustomerPayments` exige `actorUserId` con usuario activo (`ALL_ROLES`); respaldo SQLite verificado también en web OPFS, respaldo demo validado con Zod completo y sesión de UI sanitizada; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de smoke real: verificado en navegador Chromium con SQLite Wasm y OPFS que los datos persisten tras recargar y que respaldo/restauración revierte cambios y refresca sesión/turno; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de revisión autorizada: respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1 en Tauri, web OPFS y demo; descuentos manuales por línea con PIN en la UI de cobro; smoke E2E web OPFS automatizado (`npm run test:e2e`); suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de validación: flujo general de la app Tauri de escritorio validado vía WebView2 CDP (incluida persistencia y respaldo/restauración cifrada); guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de revisión autorizada: la cancelación total de una venta (`CancelSale`) revierte la deuda de la porción `CREDIT` con reducción con piso 0 dentro de la misma transacción y audita `SALE_CANCELLED`; instaladores MSI/NSIS, smoke Tauri y CI; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `customers` (Clientes y Fiado / Créditos Locales).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 4 (RF-04.1, RF-04.2).
 - **Depende de:** Módulo 1 (venta a crédito actualiza deuda), Módulo 3 (abonos en efectivo se
@@ -176,6 +179,11 @@ const listCustomerPaymentsSchema = z.object({
   `currentDebtCents + creditCents <= creditLimitCents` (`CREDIT_LIMIT_EXCEEDED`); al confirmar
   la venta suma la deuda con `customers.addDebt` dentro de la misma transacción. Una venta
   totalmente en efectivo con un cliente inactivo seleccionado no se bloquea por esta regla.
+- **Cancelación de venta con crédito:** `CancelSale` (ver `specs/001-pos-checkout.md` y
+  `002-cash-shifts.md`) reduce la deuda del cliente por la porción `CREDIT` con
+  `customers.reduceDebt` (con piso 0) en la misma transacción de la cancelación; si el cliente ya
+  no existe o la deuda fue modificada, la reducción nunca deja saldo negativo. Si la venta tenía
+  porción `CASH`, también se valida el efectivo disponible del turno antes de escribir.
 - **Abonos:**
   - Usuario existente y activo (`USER_NOT_FOUND` / `USER_INACTIVE`); cliente existente y activo
     (`CUSTOMER_NOT_FOUND` / `CUSTOMER_INACTIVE`).
@@ -417,10 +425,13 @@ rechaza Zod antes de la transacción.
   - Venta a crédito con cliente inactivo rechazada con `CUSTOMER_INACTIVE` sin crear venta ni
     deuda; venta en efectivo con ese mismo cliente permitida.
 - Flujos de venta a crédito y actualización/rollback de deuda cubiertos en
-  `src/core/use-cases/checkout/complete-sale.test.ts`.
-- Suite completa (actualización 2026-12-16): **148 pruebas en verde** en 20 archivos
-  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit` y `npm run build`
-  limpios.
+  `src/core/use-cases/checkout/complete-sale.test.ts`; reversión de deuda por cancelación total
+  cubierta en `src/core/use-cases/checkout/cancel-sale.test.ts`.
+- Suite completa (actualización 2026-12-17): **180 pruebas en verde** en 21 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit`, `npm run build`, build
+  Tauri debug/release, instaladores MSI/NSIS y smoke web/Tauri limpios. El smoke E2E web OPFS
+  automatizado (`npm run test:e2e`) cubre persistencia de datos y respaldo/restauración cifrada con
+  firma `.sig` en navegador real; el smoke Tauri cubre el flujo de escritorio con reinicio.
 
 ---
 
@@ -433,7 +444,10 @@ rechaza Zod antes de la transacción.
    `specs/001-pos-checkout.md` que el checkout: verificado 2026-12-16 con `cargo test --lib`
    (14 pruebas), build Tauri debug y arranque del ejecutable con base nueva en WAL e
    `integrity_check = ok`. La UI usa SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y
-   memoria solo con `?demo=1` (o fallback `:memory:` con aviso).
+   memoria solo con `?demo=1` (o fallback `:memory:` con aviso). El flujo general de la app Tauri
+   de escritorio se validó el 2026-12-17 vía WebView2 CDP y smoke automatizado; el guardado/lectura
+   nativo SAF de respaldo, `.sig` y CSV se validó el 2026-12-17 en emulador Android API 37
+   (manual, no CI).
 3. **Cliente inactivo en venta a crédito (resuelto 2026-12-16).** `CompleteSale` valida
    `customer.active` dentro del bloque de crédito y rechaza con `CUSTOMER_INACTIVE` antes de
    escribir; la UI sigue listando solo clientes activos para la selección.

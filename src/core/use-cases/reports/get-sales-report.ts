@@ -31,13 +31,15 @@ export class GetSalesReport {
         actorUserId: input.actorUserId,
       });
 
-      const [sales, products] = await Promise.all([
+      const [sales, products, saleReturns] = await Promise.all([
         repositories.sales.listBetween(input.from, input.to),
         repositories.products.listAll(),
+        repositories.saleReturns.listBetween(input.from, input.to),
       ]);
 
       return buildSalesReport({
         sales,
+        saleReturns,
         products,
         from: input.from,
         to: input.to,

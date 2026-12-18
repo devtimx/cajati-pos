@@ -9,6 +9,7 @@ import type {
   InventoryMovement,
   Product,
   Sale,
+  SaleReturn,
   User,
 } from '../domain/entities';
 
@@ -34,11 +35,22 @@ export interface CategoryRepository {
 }
 
 export interface SaleRepository {
+  findById(id: string): Promise<Sale | null>;
+  findByFolio(folio: number): Promise<Sale | null>;
   findByIdempotencyKey(idempotencyKey: string): Promise<Sale | null>;
   listByShiftId(shiftId: string): Promise<Sale[]>;
   listBetween(from: Date, to: Date): Promise<Sale[]>;
   nextFolio(): Promise<number>;
   save(sale: Sale): Promise<void>;
+  update(sale: Sale): Promise<void>;
+}
+
+export interface SaleReturnRepository {
+  save(saleReturn: SaleReturn): Promise<void>;
+  findById(id: string): Promise<SaleReturn | null>;
+  listBySaleId(saleId: string): Promise<SaleReturn[]>;
+  listByShiftId(shiftId: string): Promise<SaleReturn[]>;
+  listBetween(from: Date, to: Date): Promise<SaleReturn[]>;
 }
 
 export interface ShiftRepository {
@@ -66,6 +78,8 @@ export interface CustomerRepository {
   save(customer: Customer): Promise<void>;
   update(customer: Customer): Promise<void>;
   addDebt(customerId: string, amountCents: number): Promise<void>;
+  /** Reduces debt on a sale cancellation, never below zero. */
+  reduceDebt(customerId: string, amountCents: number): Promise<void>;
   /** Inserts the abono and decrements the customer debt atomically. */
   applyPayment(payment: CustomerPayment): Promise<void>;
   listPayments(customerId: string): Promise<CustomerPayment[]>;
@@ -103,6 +117,7 @@ export interface CheckoutRepositories {
   products: ProductRepository;
   categories: CategoryRepository;
   sales: SaleRepository;
+  saleReturns: SaleReturnRepository;
   shifts: ShiftRepository;
   customers: CustomerRepository;
   users: UserRepository;

@@ -54,6 +54,7 @@ const DEMO_USERS: User[] = [
     active: true,
     pinHash:
       'pbkdf2-sha256$120000$a1b2c3d4e5f60718293a4b5c6d7e8f90$1563ba0f34828ccdc9077a5276c16923136c56877c316864af21f385dc992466',
+    passwordHash: null,
     failedPinAttempts: 0,
     lockedUntil: null,
   },
@@ -64,6 +65,7 @@ const DEMO_USERS: User[] = [
     active: true,
     pinHash:
       'pbkdf2-sha256$120000$0f1e2d3c4b5a69788796a5b4c3d2e1f0$ab726583ffea674d6c849496cf1d86813476b323c93f2e3fbaa864b58f9ebcf9',
+    passwordHash: null,
     failedPinAttempts: 0,
     lockedUntil: null,
   },
@@ -74,6 +76,7 @@ const DEMO_USERS: User[] = [
     active: true,
     pinHash:
       'pbkdf2-sha256$120000$11223344556677889900aabbccddeeff$574f9f3e13e1d68ad4fe8967119ba80d43e6817ba35dac39f5baed8bd080e20f',
+    passwordHash: null,
     failedPinAttempts: 0,
     lockedUntil: null,
   },
@@ -321,6 +324,7 @@ export function createDemoState(now = new Date()): InMemoryState {
       },
     ],
     sales: [],
+    saleReturns: [],
     inventoryMovements: [],
     cashMovements: [
       {

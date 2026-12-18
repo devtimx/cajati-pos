@@ -6,6 +6,9 @@
 - **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de cierre de riesgos: respaldo SQLite verificado también en web OPFS (`WebBackupService` + worker), respaldo demo validado entidad por entidad con Zod, sesión de UI sanitizada y refrescada tras restaurar (incluido turno activo); suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de smoke real: en navegador Chromium con SQLite Wasm y OPFS se descargó un respaldo v1 íntegro (13 tablas, `ADMIN` activo), se alteró stock/precio y se creó la venta #000002, y al restaurar se revirtió a stock 23, precio $18.00 y venta #1 con cabecera POS `1 / $18.00 / $18.00` y sesión activa; un respaldo con SQLite corrupto se rechazó con mensaje seguro sin modificar datos; smoke manual no automatizado en CI; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de revisión autorizada: respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256 con contraseña de 8–200 caracteres) en Tauri, web OPFS y demo, con lectura de sobres legacy v1 sin cifrar; smoke E2E web OPFS automatizado (`npm run test:e2e`) que cubre descarga cifrada, rechazo de contraseña ausente/incorrecta o archivo alterado, restauración y persistencia; suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de validación: respaldo cifrado v2, rechazos de restauración (alterado/contraseña ausente/incorrecta), restauración, recarga y reinicio del proceso validados en la app Tauri de escritorio vía WebView2 CDP; guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37, incluida cancelación de diálogos y restauración con firma (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de revisión autorizada: firma separada `.sig` v1 (JSON `cajati-pos-backup-signature`, HMAC-SHA256 sobre `contexto|signedAt|contenido` con clave derivada de la contraseña por PBKDF2-HMAC-SHA256 y sal propia; es autenticación simétrica, no una firma de clave pública/privada) generada junto con el respaldo y verificada opcionalmente antes de descifrar/reemplazar; guardado/lectura mediante diálogo nativo de Tauri (`plugin-dialog` + `plugin-fs`) con fallback web y mensajes honestos al cancelar/fallar; instaladores MSI/NSIS, smoke Tauri y CI; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios, se agregan CA-12 y CA-13.
 - **Módulo:** `reports` / `settings` / `backup` (Reportes y Respaldos; Configuración del Negocio).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 6 (RF-06.1, RF-06.2).
 - **Depende de:** Módulo 1 (ventas, pagos y líneas), Módulo 2 (productos, costos y stock bajo),
@@ -20,6 +23,8 @@
     `src/core/use-cases/backup/create-backup.ts`, `restore-backup.ts`.
   - Puertos y adaptadores: `src/core/ports/backup.ts`,
     `src/infrastructure/backup/sqlite-backup-envelope.ts`,
+    `src/infrastructure/backup/backup-crypto.ts`,
+    `src/infrastructure/backup/backup-signature.ts`,
     `src/infrastructure/backup/in-memory-state-schema.ts`,
     `src/infrastructure/backup/in-memory-backup-service.ts`,
     `src/infrastructure/backup/web-backup-service.ts`,
@@ -31,7 +36,9 @@
   - UI: `src/ui/modules/reports/ReportsPage.tsx`,
     `src/ui/modules/settings/SettingsPage.tsx`, `src/ui/store/settings-store.ts`,
     `src/ui/lib/download.ts`, `src/ui/components/Sidebar.tsx`, `src/ui/App.tsx`,
-    `src/ui/composition-root.ts`.
+    `src/ui/composition-root.ts`; en Tauri, `src-tauri/src/lib.rs` (registro de
+    `tauri-plugin-dialog`/`tauri-plugin-fs`), `src-tauri/capabilities/default.json` (permisos
+    mínimos) y `src-tauri/tauri.conf.json` (metadatos de bundle).
 
 ---
 
@@ -67,32 +74,49 @@ proteger la información.
 - **Página Ajustes solo para `ADMIN`:** formulario de datos del negocio y sección de respaldos;
   fallback "Acceso restringido" para otros roles.
 - **Respaldo (`CreateBackup`, `RestoreBackup`) solo para `ADMIN`:**
-  - Descarga de un archivo JSON; en demo contiene el sobre `cajati-pos-backup` versión 1 con el
-    estado completo en memoria validado por Zod; nombre `cajati-pos-YYYY-MM-DD-HH-MM-SS.json`;
-    auditoría `BACKUP_CREATE`.
-  - Restauración desde archivo `.json` o contenido: valida actor antes de reemplazar, valida
-    sobre/colecciones, entidades, fechas y al menos un administrador activo, revive fechas,
-    reemplaza el estado, devuelve resumen y audita `BACKUP_RESTORE`.
+  - Descarga de un archivo JSON cifrado y su firma separada `.sig`; en demo contiene el sobre
+    `cajati-pos-backup` versión 2 con el estado completo en memoria cifrado y validado por Zod antes
+    de cifrar; nombre `cajati-pos-YYYY-MM-DD-HH-MM-SS.json` y `.json.sig`; auditoría
+    `BACKUP_CREATE` sin contraseña (incluye `fileName`, `signatureFileName` y `sizeBytes`).
+  - La firma `.sig` es un JSON `cajati-pos-backup-signature` v1 con algoritmo `HMAC-SHA256`, KDF
+    PBKDF2-HMAC-SHA256 (600 000 iteraciones), sal aleatoria de 16 bytes, `contentSha256`,
+    `signedAt` y `signature` (32 bytes base64). La clave HMAC se deriva de la contraseña con sal
+    propia y el HMAC cubre `${BACKUP_SIGNATURE_CONTEXT}|${signedAt}|${content}`. Es una firma
+    simétrica derivada de la contraseña: **no** es una firma de clave pública/privada ni permite
+    verificar sin la contraseña.
+  - Restauración desde archivo `.json` o contenido (con `.sig` opcional): valida actor antes de
+    reemplazar; si se envía firma, la verifica antes de parsear/descifrar/reemplazar; parsea el
+    sobre v2 (o el legacy v1 sin cifrar), descifra si aplica, valida sobre/colecciones, entidades,
+    fechas y al menos un administrador activo, revive fechas, reemplaza el estado, devuelve resumen
+    y audita `BACKUP_RESTORE` (con `signatureVerified`). Los respaldos sin `.sig` siguen siendo
+    restaurables.
+  - Guardado/lectura con `saveTextFile`/`pickTextFile` (`src/ui/lib/download.ts`): en Tauri usa
+    `@tauri-apps/plugin-dialog` (`save`/`open`) y `@tauri-apps/plugin-fs`
+    (`writeTextFile`/`readTextFile`) con permisos `dialog:allow-save`, `dialog:allow-open`,
+    `fs:allow-write-text-file` y `fs:allow-read-text-file`; en navegador usa descarga por anchor e
+    `input[type=file]`. El resultado distingue `saved` de `cancelled`; una cancelación o error de
+    escritura nunca muestra mensaje de éxito (si se guarda el respaldo pero se cancela la firma, se
+    muestra un aviso específico).
   - En Tauri (`TauriBackupService`): respaldo nativo de `cajati.sqlite` con snapshot `VACUUM
-    INTO`, `PRAGMA integrity_check`, sobre JSON/base64 `cajati-pos-sqlite-backup` v1 y descarga
-    del archivo; restauración con validación de formato/tamaño, integridad, 13 tablas y
-    administrador activo, y rechazo si hay una transacción interactiva abierta antes de
+    INTO` y `PRAGMA integrity_check`; TypeScript cifra el snapshot en el sobre
+    `cajati-pos-sqlite-backup` v2 (AES-256-GCM + PBKDF2-HMAC-SHA256). La restauración descifra v2
+    (o acepta v1), re-envuelve como v1 para Rust, que revalida formato/tamaño, integridad, 13
+    tablas y administrador activo, y rechaza si hay una transacción interactiva abierta antes de
     reemplazar el archivo de forma atómica.
-  - En web OPFS (`WebBackupService`): exportación `sqlite3_js_db_export` en el worker con el mismo
-    sobre `cajati-pos-sqlite-backup` v1; restauración validando en una conexión aislada
-    (`sqlite3_deserialize` solo lectura, `PRAGMA integrity_check`, 13 tablas y `ADMIN` activo)
-    antes de reemplazar el archivo OPFS, con rollback a los bytes previos si falla.
+  - En web OPFS (`WebBackupService`): exportación `sqlite3_js_db_export` en el worker y cifrado en
+    TypeScript con el mismo sobre v2; restauración descifrando en TS y validando en una conexión
+    aislada (`sqlite3_deserialize` solo lectura, `PRAGMA integrity_check`, 13 tablas y `ADMIN`
+    activo) antes de reemplazar el archivo OPFS, con rollback a los bytes previos si falla.
   - Post-restauración en UI: recarga la configuración, limpia el formulario y el carrito/resumen
     de turno, y relee el actor restaurado; si no existe o está inactivo cierra sesión; si sigue
     activo actualiza `SessionUser` (sanitizado) y recalcula su turno abierto.
 
 ### Fuera de alcance
 
-- Respaldo nativo del archivo `cajati.sqlite` hacia USB o carpeta local mediante diálogo nativo
-  de Tauri (la entrega descarga un sobre JSON/base64 con snapshot SQLite en Tauri y en web
-  OPFS), cifrado o firma del respaldo, respaldos programados y restauración selectiva. La
-  entrega incluye un snapshot JSON en memoria validado para demo, un snapshot SQLite verificado
-  en Tauri y otro en web OPFS.
+- Firma digital asimétrica de clave pública/privada, recuperación de contraseña, respaldos
+  programados y restauración selectiva. Ya existe guardado/lectura mediante diálogo nativo de
+  Tauri (escritorio y Android SAF) y una firma separada `.sig` HMAC-SHA256 derivada de la
+  contraseña; los respaldos legacy v1 sin cifrar siguen siendo restaurables.
 - Exportación/impresión de reportes (CSV, PDF, Excel) o envío por correo/WhatsApp.
 - Panel/dashboard en tiempo real, comparativas entre periodos, filtros por cajero, sucursal o
   método de pago, o reportes de inventario/clientes dedicados.
@@ -163,10 +187,17 @@ export interface BusinessSettings {
   ticketFooter: string;
 }
 
+export interface BackupSignatureFile {
+  fileName: string; // "<backup>.sig"
+  mimeType: string; // 'application/json'
+  content: string;  // JSON cajati-pos-backup-signature v1
+}
+
 export interface BackupFile {
   fileName: string;
   mimeType: string; // 'application/json'
   content: string;  // JSON del sobre
+  signature: BackupSignatureFile;
 }
 
 export interface BackupRestoreResult {
@@ -176,8 +207,13 @@ export interface BackupRestoreResult {
 
 export interface BackupService {
   describe(): string;
-  create(): Promise<BackupFile>;
-  restore(fileName: string, content: string): Promise<BackupRestoreResult>;
+  create(passphrase: string): Promise<BackupFile>;
+  restore(
+    fileName: string,
+    content: string,
+    passphrase?: string,
+    signatureContent?: string,
+  ): Promise<BackupRestoreResult>;
 }
 ```
 
@@ -207,47 +243,70 @@ export const updateBusinessSettingsSchema = z.object({
 
 export const createBackupSchema = z.object({
   actorUserId: z.string().trim().min(1).max(64),
+  passphrase: z.string().min(8).max(200),
 });
 
 export const restoreBackupSchema = z.object({
   actorUserId: z.string().trim().min(1).max(64),
   fileName: z.string().trim().min(1).max(200),
   content: z.string().min(2).max(20_000_000),
+  // Opcional para aceptar respaldos legacy v1; un v2 sin contraseña falla con
+  // BACKUP_PASSPHRASE_REQUIRED.
+  passphrase: z.string().max(200).optional(),
+  signatureContent: z.string().min(2).max(8_192).optional(),
 });
 ```
 
-### 4.3 Sobre de respaldo (demo en memoria)
+### 4.2.1 Firma separada `.sig` v1
+
+```json
+{
+  "format": "cajati-pos-backup-signature",
+  "version": 1,
+  "algorithm": "HMAC-SHA256",
+  "kdf": "PBKDF2-HMAC-SHA256",
+  "iterations": 600000,
+  "salt": "<base64 de 16 bytes>",
+  "contentSha256": "<base64 de 32 bytes>",
+  "signature": "<base64 de 32 bytes>",
+  "signedAt": "2026-12-17T12:00:00.000Z"
+}
+```
+
+La firma se calcula como `HMAC-SHA256(clave, "${contexto}|${signedAt}|${content}")` con
+`contexto = "cajati-pos-backup-signature-v1"`; la clave se deriva de la contraseña con
+PBKDF2-HMAC-SHA256 (600 000 iteraciones) y la sal del `.sig`. La verificación compara primero
+`contentSha256` y luego el HMAC en tiempo constante; cualquier alteración del respaldo, de la
+firma o del `signedAt` falla con `INVALID_BACKUP_SIGNATURE` antes de descifrar o tocar datos.
+
+### 4.3 Sobres de respaldo (v2 cifrado y v1 legacy)
 
 ```json
 {
   "format": "cajati-pos-backup",
-  "version": 1,
+  "version": 2,
   "exportedAt": "2026-12-15T12:00:00.000Z",
-  "state": {
-    "users": [],
-    "categories": [],
-    "products": [],
-    "customers": [],
-    "customerPayments": [],
-    "shifts": [],
-    "sales": [],
-    "inventoryMovements": [],
-    "cashMovements": [],
-    "auditLogs": [],
-    "settings": { "businessName": "…", "rfc": "…", "address": "…", "phone": "…", "ticketFooter": "…" },
-    "nextFolio": 1
+  "encrypted": {
+    "cipher": "AES-256-GCM",
+    "kdf": "PBKDF2-HMAC-SHA256",
+    "iterations": 600000,
+    "salt": "<base64 de 16 bytes>",
+    "iv": "<base64 de 12 bytes>",
+    "ciphertext": "<base64 del estado JSON cifrado>"
   }
 }
 ```
 
-`summary` del resultado de restauración:
-`${state.products.length} productos, ${state.customers.length} clientes, ${state.sales.length} ventas.`
+En demo, el texto plano cifrado es el `state` completo (usuarios, categorías, productos, clientes,
+abonos, turnos, ventas, movimientos, auditoría, configuración y `nextFolio`) serializado como JSON.
+En Tauri y en web OPFS el formato es `cajati-pos-sqlite-backup` v2 y el texto plano cifrado son
+los bytes del archivo SQLite; el límite es de 20 000 000 caracteres / 64 MiB decodificados y el
+ciphertext se acota antes de decodificar. `summary` del resultado de restauración:
+`${products.length} productos, ${customers.length} clientes, ${sales.length} ventas.`
 
-En Tauri y en web OPFS el respaldo usa el sobre interoperable `cajati-pos-sqlite-backup` versión
-1 con `encoding: "base64"` y el archivo SQLite codificado en `database` (límite de 20 000 000
-caracteres / 64 MiB decodificados); el resumen de restauración cuenta productos, clientes y
-ventas de la base restaurada. El sobre se parsea y valida en `sqlite-backup-envelope.ts` antes de
-llegar a SQLite.
+Los sobres legacy v1 sin cifrar (`cajati-pos-backup` con `state`, y `cajati-pos-sqlite-backup` con
+`encoding: "base64"` y `database`) siguen siendo restaurables. El sobre se parsea y valida en
+`sqlite-backup-envelope.ts`/`in-memory-backup-service.ts` antes de llegar a SQLite o al estado.
 
 ---
 
@@ -298,46 +357,69 @@ llegar a SQLite.
 ### 5.3 Respaldo y restauración
 
 - **Crear (`CreateBackup`)**:
-  1. Valida con Zod y comprueba rol `ADMIN` dentro de una unidad de trabajo.
-  2. Llama a `BackupService.create()`. El servicio demo arma el sobre:
-     `format: 'cajati-pos-backup'`, `version: 1`, `exportedAt` en ISO y `state` con el estado
-     completo en memoria; `content` es `JSON.stringify(envelope, null, 2)` y `mimeType` es
-     `application/json`.
+  1. Valida con Zod (`passphrase` de 8–200 caracteres) y comprueba rol `ADMIN` dentro de una
+     unidad de trabajo.
+  2. Llama a `BackupService.create(passphrase)`. El servicio demo serializa el estado en memoria,
+     lo cifra con AES-256-GCM y clave PBKDF2-HMAC-SHA256 (600 000 iteraciones, sal aleatoria de
+     16 bytes, IV de 12 bytes) y arma el sobre `cajati-pos-backup` v2; `content` es
+     `JSON.stringify(envelope, null, 2)` y `mimeType` es `application/json`. En Tauri y web OPFS
+     se cifra igual el snapshot SQLite verificado en el sobre `cajati-pos-sqlite-backup` v2. El
+     AAD autentica formato, contexto (`sqlite`/`memory`), `exportedAt`, cifrado, KDF, iteraciones,
+     sal e IV.
   3. `fileName` se deriva de `exportedAt.toISOString().slice(0, 19)` reemplazando `:` y `T` por
-     `-`, resultando `cajati-pos-YYYY-MM-DD-HH-MM-SS.json` (UTC).
-  4. Audita `BACKUP_CREATE` con `fileName` y `sizeBytes = content.length`.
-  5. La UI descarga el archivo con `downloadTextFile(fileName, content, mimeType)`.
+     `-`, resultando `cajati-pos-YYYY-MM-DD-HH-MM-SS.json` (UTC), y la firma usa el mismo nombre
+     con sufijo `.sig`.
+  4. El servicio genera la firma separada `.sig` v1 con la contraseña y la fecha del respaldo
+     (`createBackupSignature`) y la devuelve en `BackupFile.signature`.
+  5. Audita `BACKUP_CREATE` con `fileName`, `signatureFileName` y `sizeBytes = content.length`; la
+     contraseña nunca se guarda ni se audita.
+  6. La UI guarda ambos archivos con `saveTextFile` (diálogo nativo en Tauri o descarga en
+     navegador); si el respaldo se cancela no muestra éxito, y si la firma se cancela avisa que el
+     respaldo se guardó sin `.sig`.
 - **Restaurar (`RestoreBackup`)**:
-  1. Valida con Zod (`content` entre 2 y 20 000 000 caracteres); el archivo debe ser `.json`
-    según el input de la UI.
-  2. **Antes de reemplazar**, verifica en la base actual que el actor exista, esté activo y tenga
-    rol `ADMIN` (`USER_NOT_FOUND`, `USER_INACTIVE`, `PERMISSION_DENIED`).
-  3. `InMemoryBackupService.restore` parsea el JSON con reviver de fechas; si el parseo falla,
-     `INVALID_BACKUP`.
-  4. Exige sobre con `format === 'cajati-pos-backup'` y `version === 1`; si no, `INVALID_BACKUP`.
-  5. `parseState` valida el estado completo con `inMemoryStateSchema` (Zod): todas las
-     colecciones como arreglos, cada entidad con sus campos, importes enteros en centavos, fechas
-     `Date` válidas, estados/roles/métodos en sus enums y al menos un usuario `ADMIN` activo; si
-     no, `INVALID_BACKUP` sin modificar el estado. En Tauri y web OPFS,
-     `restore_database_backup`/`validateSqliteSnapshot` aplican las validaciones equivalentes de
-     tamaño, integridad, 13 tablas y administrador activo antes de reemplazar el archivo.
-  6. Reemplaza el estado con `database.replaceState`; si falla, `BACKUP_RESTORE_FAILED`. Las
-     fechas se reviven para las claves `createdAt`, `updatedAt`, `openedAt`, `closedAt` y
-     `lockedUntil` cuando son cadenas de fecha válidas.
+  1. Valida con Zod (`content` entre 2 y 20 000 000 caracteres; `passphrase` opcional de hasta
+     200 caracteres); el archivo debe ser `.json` seg?n el input de la UI.
+  2. **Antes de reemplazar**, verifica en la base actual que el actor exista, est? activo y tenga
+     rol `ADMIN` (`USER_NOT_FOUND`, `USER_INACTIVE`, `PERMISSION_DENIED`).
+  3. Si el usuario seleccionó una firma `.sig`, el adaptador llama a `verifyBackupSignature`
+     **antes** de parsear/descifrar/reemplazar: sin contraseña falla con
+     `BACKUP_PASSPHRASE_REQUIRED`; firma, respaldo o `signedAt` alterados, o firma de otro
+     respaldo, fallan con `INVALID_BACKUP_SIGNATURE`. Sin firma seleccionada la restauración sigue
+     permitida (retrocompatibilidad).
+  4. El adaptador parsea el sobre y rechaza formato/versi?n inv?lidos, tama?os excedidos y
+     ciphertext mal formado (`INVALID_BACKUP`). Si es v2, descifra con la contrase?a: ausente ?
+     `BACKUP_PASSPHRASE_REQUIRED`; incorrecta o contenido alterado ?
+     `INVALID_BACKUP_PASSPHRASE`. Los sobres legacy v1 se aceptan sin contrase?a.
+  5. En demo, `InMemoryBackupService.restore` revive fechas y valida el estado completo con
+     `inMemoryStateSchema` (Zod): todas las colecciones como arreglos, cada entidad con sus
+     campos, importes enteros en centavos, fechas `Date` v?lidas, estados/roles/m?todos en sus
+     enums y al menos un usuario `ADMIN` activo; si no, `INVALID_BACKUP` sin modificar el estado.
+     En Tauri y web OPFS, `restore_database_backup`/`validateSqliteSnapshot` aplican las
+     validaciones equivalentes de tama?o, integridad, 13 tablas y administrador activo antes de
+     reemplazar el archivo; Tauri descifra en TS, re-envuelve como v1 y Rust revalida el snapshot.
+  6. Reemplaza el estado con `database.replaceState` o intercambia el archivo SQLite; si falla,
+     `BACKUP_RESTORE_FAILED`. En web OPFS se restauran los bytes previos si falla el intercambio.
+     Las fechas se reviven para las claves `createdAt`, `updatedAt`, `openedAt`, `closedAt`,
+     `cancelledAt` y `lockedUntil` cuando son cadenas de fecha v?lidas.
   7. Devuelve `restoredAt = clock.now()` y `summary` con conteos de productos, clientes y ventas.
-  8. Audita `BACKUP_RESTORE` **después** del reemplazo: busca de nuevo al actor en el estado
-     restaurado y usa `userId = actor?.id ?? null` (puede ser `null` si el actor no existía en el
-     respaldo); `detailsJson` incluye `fileName`, `restoredAt` y `summary`.
+  8. Audita `BACKUP_RESTORE` **despu?s** del reemplazo: busca de nuevo al actor en el estado
+     restaurado y usa `userId = actor?.id ?? null` (puede ser `null` si el actor no exist?a en el
+     respaldo); `detailsJson` incluye `fileName`, `restoredAt`, `summary` y `signatureVerified`.
 - **UI de respaldo en Ajustes**:
-  - Muestra `backupService.describe()`: en demo, "Respaldo JSON del estado en memoria
-    (demostración web)."; en Tauri, "Respaldo nativo verificado de cajati.sqlite (copia SQLite en
-    sobre JSON)."; en web OPFS, "Respaldo verificado de la base SQLite OPFS (copia SQLite en sobre
-    JSON).".
-  - **Descargar respaldo** ejecuta `CreateBackup` y descarga el JSON generado por el adaptador
-    activo (estado en memoria en demo, snapshot SQLite verificado en Tauri y en web OPFS).
+  - Muestra `backupService.describe()`: en demo, "Respaldo cifrado del estado en memoria
+    (demostración web)."; en Tauri, "Respaldo cifrado nativo de cajati.sqlite (AES-256-GCM con
+    contraseña)."; en web OPFS, "Respaldo cifrado de la base SQLite OPFS (AES-256-GCM con
+    contraseña).".
+  - **Crear respaldo** pide contraseña y confirmación (8–200 caracteres; deben coincidir), ejecuta
+    `CreateBackup` y guarda el JSON cifrado y su `.sig` mediante `saveTextFile` (en Tauri abre el
+    diálogo nativo de guardado; en navegador descarga ambos). El mensaje recuerda conservar ambos
+    archivos y la contraseña; si se cancela el guardado del respaldo no hay éxito y si solo se
+    cancela la firma se avisa que el respaldo se guardó sin `.sig`.
   - **Seleccionar archivo** acepta `application/json,.json`, pide confirmación
-    (`window.confirm`) advirtiendo que reemplazará los datos, lee el texto y ejecuta
-    `RestoreBackup`.
+    (`window.confirm`) advirtiendo que reemplazará los datos, lee el texto con `pickTextFile`
+    (diálogo nativo en Tauri, `input[type=file]` en navegador) y ejecuta `RestoreBackup` con la
+    contraseña opcional ingresada. La firma `.sig` es opcional: **Seleccionar firma (.sig)** la lee
+    y **Quitar firma** la descarta antes de restaurar.
   - Tras restaurar muestra el resumen con fecha local, recarga `useSettingsStore`, limpia el
     formulario y carrito/resumen, y consulta al actor en el estado restaurado: si no existe o está
     inactivo, ejecuta `signOut`; si sigue activo, guarda su `SessionUser` sanitizado y recalcula
@@ -373,11 +455,14 @@ llegar a SQLite.
 
 ### 6.3 Respaldo y restauración
 
-1. Un administrador entra a **Ajustes** → **Respaldos** y pulsa **Descargar respaldo**; se genera
-   el JSON y se dispara la descarga en el navegador.
-2. Para restaurar, selecciona un `.json`, confirma el reemplazo y espera el resumen.
-3. Si el respaldo es inválido o el actor ya no es administrador activo en el estado actual, se
-   muestra el error y no se reemplaza nada.
+1. Un administrador entra a **Ajustes** → **Respaldos**, captura una contraseña de 8–200
+   caracteres y su confirmación, y pulsa **Descargar respaldo**; se genera el JSON cifrado y su
+   firma `.sig`, y se guardan ambos (diálogo nativo en Tauri o descarga en navegador).
+2. Para restaurar, ingresa la contraseña si el respaldo está cifrado, selecciona un `.json`,
+   opcionalmente selecciona su `.sig`, confirma el reemplazo y espera el resumen. Los respaldos
+   v1 legacy no requieren contraseña.
+3. Si el respaldo o la firma `.sig` son inválidos, la contraseña es incorrecta o falta, o el actor
+   ya no es administrador activo en el estado actual, se muestra el error y no se reemplaza nada.
 4. Si el respaldo restaura un estado donde el administrador actual ya no existe o está inactivo,
    la UI cierra sesión y limpia carrito/turno para evitar operar con una sesión inválida.
 5. Si el actor restaurado sigue activo, la UI refresca su sesión sanitizada y recalcula el turno
@@ -461,11 +546,12 @@ Entonces Zod rechaza la solicitud sin modificar la configuración
 ### CA-08 — Crear respaldo
 
 ```gherkin
-Dado un administrador activo
+Dado un administrador activo y una contraseña de 8–200 caracteres confirmada
 Cuando crea un respaldo
 Entonces obtiene un archivo cajati-pos-YYYY-MM-DD-HH-MM-SS.json con mimeType application/json
-Y su contenido es un JSON de respaldo versión 1 de CajaTi POS (sobre del estado en demo; sobre SQLite en Tauri y web OPFS)
-Y se audita BACKUP_CREATE con el nombre del archivo
+Y su contenido es un sobre cifrado versión 2 (AES-256-GCM + PBKDF2-HMAC-SHA256) del estado en demo o del snapshot SQLite en Tauri y web OPFS
+Y obtiene una firma separada cajati-pos-YYYY-MM-DD-HH-MM-SS.json.sig (HMAC-SHA256 con clave derivada de la contraseña)
+Y se audita BACKUP_CREATE con el nombre del archivo y de la firma, y nunca se guarda ni audita la contraseña
 Dado un supervisor o cajero
 Cuando intenta crear un respaldo
 Entonces se rechaza con PERMISSION_DENIED
@@ -474,7 +560,7 @@ Entonces se rechaza con PERMISSION_DENIED
 ### CA-09 — Restaurar respaldo
 
 ```gherkin
-Dado un administrador activo y un respaldo válido tomado antes de nuevos cambios
+Dado un administrador activo, un respaldo v2 válido y su contraseña (o un respaldo legacy v1 sin cifrar)
 Cuando restaura el respaldo
 Entonces el estado completo se reemplaza por el del respaldo, con fechas revividas como Date
 Y se devuelve un resumen con productos, clientes y ventas y se audita BACKUP_RESTORE
@@ -486,6 +572,8 @@ Y los cambios posteriores al respaldo dejan de existir
 ```gherkin
 Cuando se intenta restaurar contenido que no es JSON, con formato/versión incorrectos, colecciones faltantes o entidades/importes/fechas inválidas
 Entonces se rechaza con INVALID_BACKUP sin modificar el estado actual
+Cuando se intenta restaurar un respaldo v2 sin contraseña o con contraseña incorrecta/contenido alterado
+Entonces se rechaza con BACKUP_PASSPHRASE_REQUIRED o INVALID_BACKUP_PASSPHRASE sin modificar los datos
 Cuando se intenta restaurar un snapshot SQLite con tamaño excedido, integridad fallida, tablas de la app faltantes o sin administrador activo
 Entonces se rechaza con INVALID_BACKUP o BACKUP_NOT_AVAILABLE según el caso, sin reemplazar los datos
 Cuando un no administrador intenta restaurar o el contenido excede el tamaño permitido
@@ -504,8 +592,31 @@ Cuando la restauración termina
 Entonces la UI refresca su sesión sanitizada (sin pinHash) y recalcula su turno abierto
 ```
 
-> La verificación en navegador de estos flujos de UI queda registrada en el Completion Report de
-> la tarea.
+### CA-12 — Firma separada `.sig`
+
+```gherkin
+Dado un respaldo cifrado y su firma .sig generados con la misma contraseña
+Cuando se restaura seleccionando ambos archivos con la contraseña correcta
+Entonces la firma se verifica antes de descifrar y reemplazar
+Y se audita BACKUP_RESTORE con signatureVerified = true
+Cuando se altera el respaldo, la firma, el signedAt, se usa una firma de otro respaldo o falta la contraseña
+Entonces se rechaza con INVALID_BACKUP_SIGNATURE o BACKUP_PASSPHRASE_REQUIRED sin descifrar ni modificar datos
+Cuando se restaura sin seleccionar firma
+Entonces la restauración sigue permitida por retrocompatibilidad
+```
+
+### CA-13 — Guardado nativo y mensajes honestos
+
+```gherkin
+Dado un usuario que guarda un respaldo, una firma o un CSV en Tauri
+Cuando confirma el diálogo nativo de guardado
+Entonces el archivo se escribe en la ruta/URI elegida y la UI muestra éxito
+Cuando cancela el diálogo o la escritura falla
+Entonces la UI muestra un error o aviso honesto y nunca un mensaje de éxito
+```
+
+> La verificación en navegador y escritorio de estos flujos de UI queda registrada en el Completion
+> Report de la tarea.
 
 ---
 
@@ -516,7 +627,11 @@ Entonces la UI refresca su sesión sanitizada (sin pinHash) y recalcula su turno
 | `INVALID_REPORT_RANGE` | `from` posterior a `to` |
 | `PERMISSION_DENIED` | Actor sin rol `ADMIN`/`SUPERVISOR` en reportes o sin rol `ADMIN` en ajustes/respaldos |
 | `USER_NOT_FOUND` / `USER_INACTIVE` | Actor inexistente o inactivo |
-| `INVALID_BACKUP` | JSON inválido, formato/versión incorrectos, colecciones faltantes, entidades/importes/fechas inválidas, settings sin `businessName`, `nextFolio` inválido o respaldo sin administrador activo; en Tauri y web OPFS también integridad, tamaño o esquema SQLite inválidos |
+| `INVALID_BACKUP` | JSON inválido, formato/versión incorrectos, sobre cifrado mal formado, colecciones faltantes, entidades/importes/fechas inválidas, settings sin `businessName`, `nextFolio` inválido o respaldo sin administrador activo; en Tauri y web OPFS también integridad, tamaño o esquema SQLite inválidos |
+| `BACKUP_PASSPHRASE_REQUIRED` | Respaldo v2 cifrado sin contraseña al restaurar |
+| `INVALID_BACKUP_PASSPHRASE` | Contraseña incorrecta o contenido cifrado alterado en un respaldo v2 (GCM no autentica) |
+| `INVALID_BACKUP_SIGNATURE` | Firma `.sig` mal formada, de otro respaldo, o respaldo/`signedAt`/firma alterados |
+| `BACKUP_SIGNATURE_REQUIRED` | Código reservado en `AppErrorCode`; actualmente no se emite porque la firma es opcional al restaurar |
 | `BACKUP_CREATE_FAILED` | Fallo al generar o exportar el snapshot (nativo o SQLite Wasm OPFS) |
 | `BACKUP_RESTORE_FAILED` | Fallo al reemplazar el estado o el archivo SQLite tras validar el sobre, o base ocupada por una transacción abierta |
 | `BACKUP_NOT_AVAILABLE` | Navegador sin OPFS que cae a SQLite en memoria: respaldo persistente no disponible y controles deshabilitados |
@@ -533,26 +648,39 @@ rechazan con `ZodError` antes de escribir.
   (los repositorios Drizzle reconstruyen las ventas con sus líneas/pagos y la lista de productos).
 - Configuración: tabla `settings` (una fila con datos del negocio), accesible vía
   `SettingsRepository.get()/save()`. No se requiere migración nueva.
-- Respaldo demo: serializa el estado en memoria (`InMemoryState`) como JSON; no lee ni escribe
-  `cajati.sqlite`, no usa el sistema de archivos nativo y no ejecuta `PRAGMA integrity_check`.
-  La restauración valida el estado completo con `inMemoryStateSchema` (Zod por entidad, importes
-  enteros y fechas `Date` válidas) y exige un `ADMIN` activo antes de reemplazar.
+- Respaldo demo: serializa el estado en memoria (`InMemoryState`) como JSON, lo cifra con
+  AES-256-GCM + PBKDF2-HMAC-SHA256 (600 000 iteraciones, sal de 16 bytes, IV de 12 bytes, AAD
+  ligado al sobre) y arma el sobre `cajati-pos-backup` v2; no lee ni escribe `cajati.sqlite`, no
+  usa el sistema de archivos nativo y no ejecuta `PRAGMA integrity_check`. La restauración acepta
+  v2 (descifrando con la contraseña) o v1 legacy sin cifrar, valida el estado completo con
+  `inMemoryStateSchema` (Zod por entidad, importes enteros y fechas `Date` válidas, con campos de
+  cancelación opcionales/nulos para retrocompatibilidad) y exige un `ADMIN` activo antes de
+  reemplazar. La criptografía compartida vive en `src/infrastructure/backup/backup-crypto.ts`, la
+  firma `.sig` en `src/infrastructure/backup/backup-signature.ts` y el parseo del sobre en
+  `src/infrastructure/backup/sqlite-backup-envelope.ts`. En Tauri el guardado/lectura del archivo
+  final usa los plugins `dialog`/`fs` con permisos mínimos; en navegador, descarga/input de
+  archivo. La tabla `sales` ya incluía `cancelled_at`, `cancelled_by_user_id` y
+  `cancellation_reason`, por lo que no hubo migración nueva.
 - Auditoría: `audit_logs` es solo inserción; `BACKUP_CREATE` y `BACKUP_RESTORE` se agregan al
   estado vigente (tras una restauración, la auditoría previa del respaldo reemplaza a la actual y
   luego se añade el evento de restauración).
 - En SQLite/Tauri el respaldo nativo está implementado en `src-tauri/src/db.rs` y expuesto por
   `TauriBackupService`. `create_database_backup` ejecuta `VACUUM INTO` sobre un archivo temporal
   (incluye páginas confirmadas aún en WAL), verifica `PRAGMA integrity_check` y devuelve un sobre
-  JSON/base64 `cajati-pos-sqlite-backup` v1. `restore_database_backup` valida el sobre y su
-  tamaño (máximo 20M caracteres / 64 MiB decodificados), escribe un archivo temporal, verifica
-  integridad, las 13 tablas y al menos un `ADMIN` activo, rechaza la restauración si hay una
-  sesión transaccional abierta, cierra el pool, limpia `-wal`/`-shm`, aparta el archivo previo
-  (`.cajati-pre-restore.sqlite`), coloca el snapshot, reabre y migra, y revierte el intercambio si
-  la apertura falla. Los comandos devuelven solo códigos estáticos; `TauriBackupService` los
-  traduce a `AppError` sin exponer rutas ni stack.
+  JSON/base64 `cajati-pos-sqlite-backup` v1 que `TauriBackupService` cifra en TypeScript como
+  sobre v2. Al restaurar, TypeScript descifra el sobre v2 (o acepta v1 legacy), valida el
+  contrato y re-envuelve el snapshot como v1 para llamar a `restore_database_backup`, que valida
+  el sobre y su tamaño (máximo 20M caracteres / 64 MiB decodificados), escribe un archivo
+  temporal, verifica integridad (revalidando el `PRAGMA integrity_check`), las 13 tablas y al
+  menos un `ADMIN` activo, rechaza la restauración si hay una sesión transaccional abierta,
+  cierra el pool, limpia `-wal`/`-shm`, aparta el archivo previo (`.cajati-pre-restore.sqlite`),
+  coloca el snapshot, reabre y migra, y revierte el intercambio si la apertura falla. Los
+  comandos devuelven solo códigos estáticos; `TauriBackupService` los traduce a `AppError` sin
+  exponer rutas ni stack.
 - En web OPFS (`WebBackupService` + worker SQLite Wasm): `export` usa
-  `sqlite3_js_db_export` y arma el mismo sobre `cajati-pos-sqlite-backup` v1; `import` valida en
-  una conexión `:memory:` aislada con `sqlite3_deserialize` en modo solo lectura,
+  `sqlite3_js_db_export` en el worker y cifra en TypeScript el snapshot en el sobre
+  `cajati-pos-sqlite-backup` v2; `import` descifra v2 (o acepta v1 legacy) en TS y valida en una
+  conexión `:memory:` aislada con `sqlite3_deserialize` en modo solo lectura,
   `PRAGMA integrity_check`, las 13 tablas y un `ADMIN` activo, exporta los bytes previos, cierra
   la conexión activa, reemplaza el archivo OPFS con `OpfsDb.importDb`/`OpfsWlDb.importDb`, reabre
   y reaplica migraciones; si falla restaura los bytes previos. Las peticiones del worker se
@@ -579,61 +707,91 @@ rechazan con `ZodError` antes de escribir.
     redondeo.
   - Autorización `ADMIN`/`SUPERVISOR`, rechazo a cajero y usuario inactivo.
   - Rechazo de rango invertido con `INVALID_REPORT_RANGE`.
-- `src/core/use-cases/settings/settings-backup.test.ts` (8 pruebas):
+- `src/core/use-cases/settings/settings-backup.test.ts` (13 pruebas):
   - Configuración: solo administrador actualiza y audita `SETTINGS_UPDATE` (RFC normalizado);
     pie de ticket vacío conserva el anterior; RFC/nombre inválidos rechazados sin escribir.
-  - Respaldos: solo administrador crea, nombre/formato/versión esperados y auditoría
-    `BACKUP_CREATE`; restauración reemplaza el estado completo, revive fechas y audita
-    `BACKUP_RESTORE`; respaldos inválidos (incompletos, sin administrador activo, con entidades/
-    fechas/importes/roles inválidos o colecciones mal formadas) no modifican el estado; permisos y
-    tamaño se validan antes de reemplazar.
-- `src/infrastructure/backup/tauri-backup-service.test.ts` (5 pruebas): creación nativa mapeada a
-  `BackupFile`, restauración con fecha/resumen, códigos nativos de validación traducidos a
-  `INVALID_BACKUP`, base ocupada como `BACKUP_RESTORE_FAILED` con guía accionable y ocultamiento
-  de errores crudos de sistema de archivos en `BACKUP_CREATE_FAILED`/`BACKUP_RESTORE_FAILED`.
-- `src/infrastructure/backup/web-backup-service.test.ts` (5 pruebas) y
+  - Respaldos: solo administrador crea, nombre/formato/versión esperados, sobre v2 cifrado sin
+    texto plano y auditoría `BACKUP_CREATE` sin contraseña; restauración reemplaza el estado
+    completo, revive fechas y audita `BACKUP_RESTORE`; respaldos inválidos (incompletos, sin
+    administrador activo, con entidades/fechas/importes/roles inválidos o colecciones mal
+    formadas) no modifican el estado; permisos, tamaño y contraseña (Zod) se validan antes de
+    reemplazar; restauración de sobre legacy v1 sin cifrar sigue funcionando.
+  - Firma `.sig`: creación con `cajati-pos-backup-signature` v1, restauración con firma
+    verificada (`signatureVerified: true`), rechazo de firma/respaldo/`signedAt` alterados, firma
+    de otro respaldo o contraseña incorrecta/ausente con `INVALID_BACKUP_SIGNATURE`/
+    `BACKUP_PASSPHRASE_REQUIRED` sin modificar el estado, y restauración sin firma permitida.
+- `src/infrastructure/backup/tauri-backup-service.test.ts` (7 pruebas): creación cifrada v2 y
+  restauración v2/v1 legacy con fecha/resumen, códigos nativos de validación traducidos a
+  `INVALID_BACKUP`, contraseña ausente/incorrecta como `BACKUP_PASSPHRASE_REQUIRED`/
+  `INVALID_BACKUP_PASSPHRASE`, base ocupada como `BACKUP_RESTORE_FAILED` con guía accionable y
+  ocultamiento de errores crudos de sistema de archivos en `BACKUP_CREATE_FAILED`/
+  `BACKUP_RESTORE_FAILED`.
+- `src/infrastructure/backup/web-backup-service.test.ts` (9 pruebas) y
   `src/infrastructure/database/web/web-backup-validation.test.ts` (6 pruebas): sobre
-  `cajati-pos-sqlite-backup`, parseo/límites, round-trip base64, validación SQLite Wasm real
-  (integridad, tablas faltantes, admin inactivo/ausente) y mapeo a códigos estables.
+  `cajati-pos-sqlite-backup` v2 cifrado y v1 legacy, parseo/límites, round-trip base64,
+  contraseña ausente/incorrecta, validación SQLite Wasm real (integridad, tablas faltantes, admin
+  inactivo/ausente), rollback de bytes previos y mapeo a códigos estables.
 - `src/infrastructure/database/web/web-sqlite.test.ts`: RPC `exportDatabase`/`importDatabase` del
-  cliente del worker; `src/ui/store/session-store.test.ts` (3 pruebas): sanitización de sesión.
-- Suite completa (actualización 2026-12-16): **148 pruebas en verde** en 20 archivos
-  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit` y `npm run build`
-  limpios. Las pruebas Rust cubren migración idempotente, pragmas WAL/foreign_keys, binding
-  parametrizado, transacciones interactivas/lote con rollback y persistencia, barrido de sesiones
-  abandonadas, respaldo/restauración round-trip con escrituras WAL, rechazo de sobres inválidos o
-  corruptos, esquema ajeno, ausencia de administrador activo y restauración bloqueada por
-  transacción abierta.
+  cliente del worker; `src/ui/store/session-store.test.ts` (3 pruebas): sanitización de sesión;
+  `src/ui/store/pos-store.test.ts` (4 pruebas): descuento manual por línea y descuento global con
+  clamp al bruto disponible.
+- Smoke E2E web OPFS automatizado (`npm run test:e2e`, `scripts/e2e-smoke.mjs`): descarga de
+  respaldo v2 cifrado y `.sig` sin texto plano, rechazo de respaldo alterado, contraseña
+  ausente/incorrecta y firma alterada/de otro respaldo sin modificar datos, restauración exitosa
+  con `.sig` verificada que revierte un cambio posterior y persistencia del estado/turno tras
+  recargar.
+- Smoke Tauri de escritorio (`scripts/tauri-smoke.mjs`): flujo POS,
+  venta con descuentos/PIN, cancelación con PIN y persistencia tras reiniciar el proceso sobre
+  SQLite nativo; no automatiza diálogos nativos de archivo (se validaron manualmente en emulador
+  Android API 37 y en revisión de escritorio). CI (`.github/workflows/ci.yml`) ejecuta
+  web/unit/E2E, Rust, smoke Tauri en Windows y, manual o por tag, genera y publica instaladores
+  MSI/NSIS.
+- Suite completa (actualización 2026-12-17): **180 pruebas en verde** en 21 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit`, `npm run build`, build
+  Tauri debug/release, instaladores MSI/NSIS y smoke E2E web/Tauri limpios. Las pruebas Rust
+  cubren migración idempotente, pragmas WAL/foreign_keys, binding parametrizado, transacciones
+  interactivas/lote con rollback y persistencia, barrido de sesiones abandonadas,
+  respaldo/restauración round-trip con escrituras WAL, rechazo de sobres inválidos o corruptos,
+  esquema ajeno, ausencia de administrador activo y restauración bloqueada por transacción
+  abierta.
 
 ---
 
 ## 11. Riesgos
 
-1. **Respaldo implementado en Tauri y web OPFS, sin cifrado ni copia directa.** RF-06.2 pide
-   respaldo/restauración del archivo `cajati.sqlite` en un clic hacia USB, carpeta local o
-   descarga. En Tauri se implementó un snapshot `VACUUM INTO` verificado con `PRAGMA
-   integrity_check`; en web OPFS se exporta la base SQLite Wasm con `sqlite3_js_db_export` y se
-   restaura con validación previa en conexión aislada y rollback; ambos comparten el sobre
-   JSON/base64 `cajati-pos-sqlite-backup` v1 (límite de 20M caracteres / 64 MiB decodificados).
-   En `?demo=1` se conserva el respaldo JSON `cajati-pos-backup` v1 del estado en memoria. Se
-   descarga como JSON; no se copia a USB ni usa diálogo nativo, cifrado, firma, respaldos
-   programados ni restauración selectiva. En web, el flujo real en navegador con OPFS no se
-   automatiza en Vitest (se prueba la validación con SQLite Wasm en Node y un cliente RPC
-   simulado); sin embargo, se verificó en smoke manual el 2026-12-16 (respaldo descargado,
-   mutación de datos, restauración y rechazo de respaldo corrupto sin modificar los datos). Si el
-   navegador cae a memoria sin OPFS, `UnavailableBackupService` responde `BACKUP_NOT_AVAILABLE` y
-   deshabilita los controles.
-2. **El respaldo contiene datos sensibles.** El sobre JSON de demo, el snapshot SQLite en base64
-   de Tauri y el de web OPFS incluyen hashes PBKDF2 de PIN de todos los usuarios, datos
-   fiscales/contacto de clientes y bitácora de auditoría sin cifrar. Debe resguardarse como
-   información sensible; conviene cifrado o sanitización en una tarea futura.
+1. **Respaldo cifrado con diálogo nativo y firma `.sig` (actualizado 2026-12-17).** En Tauri se
+   toma un snapshot `VACUUM INTO` verificado con `PRAGMA integrity_check`; en web OPFS se exporta
+   la base SQLite Wasm con `sqlite3_js_db_export` y se restaura con validación previa en conexión
+   aislada y rollback; ambos comparten el sobre JSON/base64 `cajati-pos-sqlite-backup` v2 cifrado
+   (AES-256-GCM + PBKDF2-HMAC-SHA256, límite de 20M caracteres / 64 MiB decodificados) y aceptan
+   al restaurar sobres legacy v1 sin cifrar. En `?demo=1` se cifra el sobre JSON
+   `cajati-pos-backup` v2 del estado en memoria. El guardado y la lectura usan el diálogo nativo
+   de Tauri (`plugin-dialog` + `plugin-fs`) con permisos mínimos, con fallback web de
+   descarga/input de archivo; la firma `.sig` es HMAC-SHA256 simétrica derivada de la contraseña,
+   no una firma de clave pública/privada, y su verificación es opcional al restaurar. No hay
+   respaldos programados ni restauración selectiva. El flujo web está automatizado en
+   `npm run test:e2e` y el flujo nativo de escritorio en `scripts/tauri-smoke.mjs` (que no
+   automatiza el diálogo nativo de archivo); el guardado/lectura nativo Android SAF (respaldo,
+   `.sig` y CSV, cancelación de diálogo y restauración con firma) se validó el 2026-12-17 en
+   emulador API 37 con la APK debug, de forma manual y fuera de CI. Si el navegador cae a memoria
+   sin OPFS, `UnavailableBackupService` responde `BACKUP_NOT_AVAILABLE` y deshabilita los controles.
+2. **El respaldo cifrado y la contraseña (actualizado 2026-12-16).** El sobre cifrado ya no expone
+   en texto plano hashes PBKDF2 de PIN, datos fiscales/contacto de clientes ni auditoría; sin
+   embargo, la contraseña no se audita, no se almacena y no es recuperable: si se pierde, el
+   respaldo no puede restaurarse. PBKDF2-HMAC-SHA256 con 600 000 iteraciones (WebCrypto) protege
+   contra fuerza bruta offline razonable pero no impide ataques si la contraseña es débil; se
+   exige mínimo 8 caracteres. Los respaldos legacy v1 sin cifrar siguen siendo legibles y
+   restaurables, por lo que deben tratarse como sensibles. El AAD liga formato/contexto/fecha/
+   parámetros del sobre, de modo que alterar metadatos invalida la autenticación GCM.
 3. **Validación de respaldo reforzada.** En demo `inMemoryStateSchema` (Zod) valida entidad por
    entidad, importes enteros, fechas `Date` válidas, enums y al menos un administrador activo. En
    Tauri y web OPFS se valida tamaño, `PRAGMA integrity_check`, las 13 tablas requeridas y un
-   `ADMIN` activo antes de reemplazar; el rollback web restaura los bytes previos si falla el
-   intercambio. Como límite residual, en SQLite no se hace una validación semántica de cada fila
-   más allá de la integridad, el esquema esperado y el administrador activo; añadir cifrado o
-   firma queda en una tarea futura.
+   `ADMIN` activo antes de reemplazar, y Tauri revalida el snapshot re-envuelto como v1 tras
+   descifrar en TS; el rollback web restaura los bytes previos si falla el intercambio. Como
+   límite residual, en SQLite no se hace una validación semántica de cada fila más allá de la
+   integridad, el esquema esperado y el administrador activo; la firma `.sig` es HMAC-SHA256
+   simétrica derivada de la contraseña (no una firma asimétrica de clave pública/privada) y la
+   sanitización de datos sigue pendiente.
 4. **Sesión de UI tras restaurar (actualizado 2026-12-16).** Tras la restauración la UI recarga
    configuración, limpia formulario, carrito y resumen, relee el actor restaurado y, si sigue
    activo, guarda su `SessionUser` sanitizado y recalcula su turno abierto; si no existe o está
@@ -645,14 +803,18 @@ rechazan con `ZodError` antes de escribir.
    Wasm/OPFS y Tauri SQLite nativo. Verificado 2026-12-16: `cargo test --lib` (14 pruebas), build
    Tauri debug y arranque del ejecutable con base nueva en WAL, `PRAGMA integrity_check = ok` y
    migración 1 aplicada; la UI ya consume el adaptador transaccional nativo de
-   `specs/001-pos-checkout.md`. Queda pendiente validar el flujo completo de UI en escritorio y
-   móvil; el smoke manual de respaldo/restauración OPFS en navegador real ya se realizó el
-   2026-12-16, pero sigue sin automatización en CI.
-6. **Reportes limitados.** No hay exportación, impresión, comparativas, filtros por cajero o
-   método, ni desglose de cancelaciones (solo se excluyen ventas no `COMPLETED`, pero no existe
-   caso de uso de cancelación). La utilidad es estimada con el costo histórico de la línea y el
-   redondeo por línea; el stock bajo usa `<=` y depende de que los productos estén activos y con
-   `trackInventory`.
+   `specs/001-pos-checkout.md`. El flujo de respaldo/restauración OPFS en navegador real está
+   automatizado desde 2026-12-16 (`npm run test:e2e`); el flujo equivalente en la app Tauri de
+   escritorio se validó el 2026-12-17 vía WebView2 CDP y smoke automatizado
+   (`scripts/tauri-smoke.mjs`, incluido en CI junto con web/unit/Rust). El guardado/lectura nativo
+   SAF de respaldo/`.sig`/CSV se validó el 2026-12-17 en emulador Android API 37 con la APK debug
+   (manual, no CI); queda pendiente generar instaladores firmados para distribución (los MSI/NSIS
+   locales se generan sin firma) y APK/AAB Android de release.
+6. **Reportes limitados.** No hay exportación, impresión, comparativas ni filtros por cajero o
+   método. El reporte excluye ventas `CANCELLED` (ya existe `CancelSale`, que las excluye de
+   métricas y de `cashSalesOf`), pero no muestra un desglose separado de cancelaciones. La
+   utilidad es estimada con el costo histórico de la línea y el redondeo por línea; el stock bajo
+   usa `<=` y depende de que los productos estén activos y con `trackInventory`.
 7. **Configuración acotada.** No se pueden borrar el pie de ticket ni editar impuestos, moneda o
    impresoras; `SETTINGS_NOT_FOUND` no se utiliza; el RFC solo se valida por formato y no se
    integra aún con CFDI 4.0.

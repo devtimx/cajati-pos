@@ -19,6 +19,8 @@
   "dependencies": {
     "@sqlite.org/sqlite-wasm": "3.55.0-build1",
     "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-fs": "^2.8.0",
     "drizzle-orm": "^0.45.4",
     "lucide-react": "^0.545.0",
     "react": "^19.3.1",

@@ -38,7 +38,7 @@ export class CompleteSale {
 
   async execute(rawRequest: CheckoutRequest): Promise<CompleteSaleResult> {
     const input = checkoutRequestSchema.parse(rawRequest);
-    const authorizerUserId = await this.authorizeManualDiscount(input);
+    const authorizerUserId = await this.authorizeDiscount(input);
 
     const result = await this.dependencies.unitOfWork.run(async (repositories) => {
       const existing = await repositories.sales.findByIdempotencyKey(input.idempotencyKey);
@@ -64,7 +64,11 @@ export class CompleteSale {
           action: 'SALE_DISCOUNT_AUTHORIZED',
           entityType: 'SALE',
           entityId: sale.id,
-          detailsJson: JSON.stringify({ discountCents: sale.discountCents }),
+          detailsJson: JSON.stringify({
+            discountCents: sale.discountCents,
+            manualDiscountCents: prepared.cart.manualDiscountCents,
+            globalDiscountCents: prepared.cart.globalDiscountCents,
+          }),
           createdAt,
         };
         await repositories.auditLogs.append(audit);
@@ -101,20 +105,21 @@ export class CompleteSale {
   }
 
   /**
-   * Manual discounts always require an active supervisor/admin PIN. The
-   * authorization runs in its own transaction so failed attempts persist even
-   * if the sale is later rejected.
+   * Manual and ticket-level discounts always require an active supervisor/admin
+   * PIN. The authorization runs in its own transaction so failed attempts
+   * persist even if the sale is later rejected.
    */
-  private async authorizeManualDiscount(input: CheckoutRequestParsed): Promise<string | null> {
-    const hasManualDiscount = input.lines.some((line) => line.discountCents > 0);
-    if (!hasManualDiscount) {
+  private async authorizeDiscount(input: CheckoutRequestParsed): Promise<string | null> {
+    const manualDiscountCents = input.lines.reduce((total, line) => total + line.discountCents, 0);
+    const discountCents = manualDiscountCents + input.globalDiscountCents;
+    if (discountCents === 0) {
       return null;
     }
     if (!input.authorizerUserId || !input.authorizerPin) {
       throw new AppError(
         'PERMISSION_DENIED',
-        'Los descuentos manuales requieren autorización de un supervisor o administrador.',
-        { discountCents: input.lines.reduce((total, line) => total + line.discountCents, 0) },
+        'Los descuentos requieren autorización de un supervisor o administrador.',
+        { discountCents },
       );
     }
 
@@ -215,7 +220,7 @@ export class CompleteSale {
       };
     });
 
-    const cart = calculateCart(cartLines);
+    const cart = calculateCart(cartLines, { globalDiscountCents: input.globalDiscountCents });
     const paymentsTotal = input.payments.reduce((total, payment) => total + payment.amountCents, 0);
     if (paymentsTotal !== cart.totalCents) {
       throw new AppError(
@@ -302,6 +307,7 @@ export class CompleteSale {
       saleId,
       productId: line.productId,
       productNameSnapshot: line.productName,
+      unit: prepared.products.get(line.productId)?.unit ?? 'PIECE',
       quantity: line.quantity,
       unitPriceCents: line.unitPriceCents,
       unitCostCents: line.unitCostCents,
@@ -336,6 +342,10 @@ export class CompleteSale {
       changeCents: prepared.changeCents,
       notes: input.notes ?? null,
       status: 'COMPLETED',
+      cancelledAt: null,
+      cancelledByUserId: null,
+      cancellationReason: null,
+      cancelledInShiftId: null,
       createdAt,
       lines,
       payments,

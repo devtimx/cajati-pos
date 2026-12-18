@@ -1,7 +1,11 @@
-import { Check, Printer, X } from 'lucide-react';
+import { Download, Printer, X } from 'lucide-react';
+import { useState } from 'react';
+import { isAppError } from '../../../core/domain/errors';
 import { formatCents } from '../../../core/domain/money';
+import { shiftSummaryToCsv } from '../../../core/domain/reporting';
 import type { ShiftSummary } from '../../../core/domain/shift';
 import { useEscapeKey } from '../../hooks/use-escape-key';
+import { saveTextFile } from '../../lib/download';
 import { formatDateTime, formatTime, paymentMethodLabel } from '../../lib/format';
 import { businessNameOf, useSettingsStore } from '../../store/settings-store';
 
@@ -16,7 +20,16 @@ const MOVEMENT_LABELS: Record<string, string> = {
   WITHDRAWAL: 'Retiro',
   DEPOSIT: 'Depósito',
   EXPENSE: 'Gasto',
+  SALE_CANCEL: 'Cancelación de venta',
+  SALE_REFUND: 'Reembolso por devolución',
 };
+
+function errorMessage(caught: unknown, fallback: string): string {
+  if (isAppError(caught)) {
+    return caught.message;
+  }
+  return caught instanceof Error ? caught.message : fallback;
+}
 
 function formatSignedDifference(differenceCents: number): string {
   if (differenceCents > 0) {
@@ -47,7 +60,10 @@ function ReceiptRow({
 
 export function CutXModal({ summary, variant = 'X', cashierName, onClose }: CutXModalProps) {
   const settings = useSettingsStore((state) => state.settings);
-  useEscapeKey(true, onClose);
+  const [exporting, setExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  useEscapeKey(!exporting, onClose);
 
   const { shift } = summary;
   const isZ = variant === 'Z';
@@ -64,6 +80,31 @@ export function CutXModal({ summary, variant = 'X', cashierName, onClose }: CutX
   const paymentsWithActivity = summary.payments.filter(
     (payment) => payment.count > 0 || payment.amountCents > 0,
   );
+
+  const exportCsv = async () => {
+    if (exporting) {
+      return;
+    }
+    setExporting(true);
+    setExportNotice(null);
+    setExportError(null);
+    try {
+      const stamp = (isZ && shift.closedAt ? shift.closedAt : summary.generatedAt)
+        .toISOString()
+        .slice(0, 10);
+      const fileName = `corte-${variant.toLowerCase()}-${shift.id.slice(-8)}-${stamp}.csv`;
+      const saved = await saveTextFile(fileName, shiftSummaryToCsv(summary), 'text/csv');
+      if (saved.status === 'cancelled') {
+        setExportError('Guardado cancelado. El archivo CSV no se escribió.');
+        return;
+      }
+      setExportNotice(`Corte exportado: ${fileName}`);
+    } catch (caught) {
+      setExportError(errorMessage(caught, 'No se pudo exportar el corte a CSV.'));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div
@@ -129,6 +170,9 @@ export function CutXModal({ summary, variant = 'X', cashierName, onClose }: CutX
             <div className="space-y-1">
               <ReceiptRow label="Tickets" value={String(summary.salesCount)} />
               <ReceiptRow label="Total vendido" value={formatCents(summary.grossSalesCents)} />
+              {summary.returnsCents > 0 && (
+                <ReceiptRow label="Devoluciones" value={formatCents(summary.returnsCents)} />
+              )}
               <ReceiptRow label="IVA" value={formatCents(summary.taxIvaCents)} />
               <ReceiptRow label="IEPS" value={formatCents(summary.taxIepsCents)} />
               {summary.discountCents > 0 && (
@@ -158,7 +202,16 @@ export function CutXModal({ summary, variant = 'X', cashierName, onClose }: CutX
             <p className="mb-1 font-bold uppercase tracking-wide">Efectivo</p>
             <div className="space-y-1">
               <ReceiptRow label="Fondo inicial" value={formatCents(shift.openingCashCents)} />
-              <ReceiptRow label="Ventas en efectivo" value={formatCents(summary.cashSalesCents)} />
+              <ReceiptRow
+                label="Ventas en efectivo"
+                value={formatCents(summary.cashSalesCents + summary.refundCashCents)}
+              />
+              {summary.refundCashCents > 0 && (
+                <ReceiptRow
+                  label="Reembolsos en efectivo"
+                  value={`− ${formatCents(summary.refundCashCents)}`}
+                />
+              )}
               {summary.depositsCents > 0 && (
                 <ReceiptRow label="Depósitos" value={`+ ${formatCents(summary.depositsCents)}`} />
               )}
@@ -237,21 +290,43 @@ export function CutXModal({ summary, variant = 'X', cashierName, onClose }: CutX
           </article>
         </div>
 
-        <footer className="print-hidden flex gap-2 border-t border-line px-5 py-4">
+        {(exportError || exportNotice) && (
+          <div className="print-hidden border-t border-line px-5 py-2.5">
+            {exportError ? (
+              <p role="alert" className="text-[11px] font-medium text-danger">
+                {exportError}
+              </p>
+            ) : (
+              <p role="status" className="text-[11px] text-accent">
+                {exportNotice}
+              </p>
+            )}
+          </div>
+        )}
+
+        <footer className="print-hidden flex flex-wrap gap-2 border-t border-line px-5 py-4">
+          <button
+            type="button"
+            onClick={() => void exportCsv()}
+            disabled={exporting}
+            className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl border border-line bg-panel px-3 text-xs font-semibold text-ink transition-colors hover:bg-panel-soft disabled:opacity-40"
+          >
+            <Download size={16} aria-hidden="true" />
+            {exporting ? 'Exportando…' : 'CSV'}
+          </button>
           <button
             type="button"
             onClick={() => window.print()}
-            className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl border border-line bg-panel-soft text-sm font-semibold text-ink transition-colors hover:bg-elevated"
+            className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl border border-line bg-panel-soft px-3 text-xs font-semibold text-ink transition-colors hover:bg-elevated"
           >
-            <Printer size={17} aria-hidden="true" />
+            <Printer size={16} aria-hidden="true" />
             Imprimir
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent text-sm font-bold text-canvas transition-colors hover:bg-[#34d36f]"
+            className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-3 text-xs font-bold text-canvas transition-colors hover:bg-[#34d36f]"
           >
-            <Check size={17} aria-hidden="true" />
             {isZ ? 'Entendido' : 'Cerrar'}
           </button>
         </footer>

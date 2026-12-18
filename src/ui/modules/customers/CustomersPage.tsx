@@ -6,6 +6,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   UserRound,
@@ -16,6 +17,10 @@ import type { Customer, CustomerPayment, PaymentMethod } from '../../../core/dom
 import { isAppError } from '../../../core/domain/errors';
 import { formatCents } from '../../../core/domain/money';
 import { appContainer } from '../../composition-root';
+import {
+  PaymentReceiptModal,
+  type PaymentReceiptData,
+} from '../../components/PaymentReceiptModal';
 import { ModalShell } from '../../components/ModalShell';
 import { formatDateTime, paymentMethodLabel } from '../../lib/format';
 import { centsToInput, parseMoneyInput } from '../../lib/money-input';
@@ -78,6 +83,7 @@ export function CustomersPage({ user }: CustomersPageProps) {
   const [historyTarget, setHistoryTarget] = useState<Customer | null>(null);
   const [history, setHistory] = useState<CustomerPayment[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [receipt, setReceipt] = useState<PaymentReceiptData | null>(null);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -184,6 +190,21 @@ export function CustomersPage({ user }: CustomersPageProps) {
     }
   };
 
+  const reactivate = async (customer: Customer) => {
+    if (!window.confirm(`¿Reactivar a "${customer.name}"?`)) {
+      return;
+    }
+    try {
+      await appContainer.reactivateCustomer.execute({
+        actorUserId: user.id,
+        customerId: customer.id,
+      });
+      await reload();
+    } catch (caught) {
+      window.alert(errorMessage(caught, 'No se pudo reactivar al cliente.'));
+    }
+  };
+
   const openPayment = (customer: Customer) => {
     setPaymentTarget(customer);
     setPaymentAmount(centsToInput(customer.currentDebtCents));
@@ -212,13 +233,21 @@ export function CustomersPage({ user }: CustomersPageProps) {
     setPaying(true);
     setPaymentError(null);
     try {
-      await appContainer.registerCustomerPayment.execute({
+      const payment = await appContainer.registerCustomerPayment.execute({
         userId: user.id,
         customerId: paymentTarget.id,
         amountCents,
         method: paymentMethod,
         shiftId: paymentMethod === 'CASH' ? activeShift?.id : undefined,
         reference: paymentReference.trim() || undefined,
+      });
+      const previousDebtCents = paymentTarget.currentDebtCents;
+      setReceipt({
+        customerName: paymentTarget.name,
+        cashierName: user.name,
+        previousDebtCents,
+        remainingDebtCents: Math.max(0, previousDebtCents - payment.amountCents),
+        payment,
       });
       setPaymentTarget(null);
       await reload();
@@ -399,6 +428,16 @@ export function CustomersPage({ user }: CustomersPageProps) {
                               <Trash2 size={15} aria-hidden="true" />
                             </button>
                           </>
+                        )}
+                        {canManage && !customer.active && (
+                          <button
+                            type="button"
+                            onClick={() => void reactivate(customer)}
+                            title="Reactivar"
+                            className="rounded-lg p-1.5 text-muted hover:bg-accent/10 hover:text-accent"
+                          >
+                            <RotateCcw size={15} aria-hidden="true" />
+                          </button>
                         )}
                       </div>
                     </td>
@@ -609,6 +648,9 @@ export function CustomersPage({ user }: CustomersPageProps) {
             </ul>
           )}
         </ModalShell>
+      )}
+      {receipt && (
+        <PaymentReceiptModal data={receipt} onClose={() => setReceipt(null)} />
       )}
     </main>
   );

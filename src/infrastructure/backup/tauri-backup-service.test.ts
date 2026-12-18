@@ -44,7 +44,7 @@ function nativeCreateResult() {
 }
 
 describe('TauriBackupService', () => {
-  it('encrypts the native snapshot into an encrypted v2 envelope', async () => {
+  it('encrypts the native snapshot into a v3 envelope with recovery and Ed25519 signature', async () => {
     const { invoke, calls } = createInvoker(async () => nativeCreateResult());
     const service = new TauriBackupService(invoke);
 
@@ -53,12 +53,18 @@ describe('TauriBackupService', () => {
     expect(file.fileName).toBe('cajati-pos-2026-12-16-10-00-00.json');
     expect(file.mimeType).toBe('application/json');
     expect(file.content).not.toContain(PASSPHRASE);
+    expect(file.content).not.toContain(file.recoveryCode);
+    expect(file.recoveryCode).toMatch(/^[A-Z2-9]{4}(-[A-Z2-9]{4}){7}$/);
     const parsed = JSON.parse(file.content) as { format: string; version: number };
-    expect(parsed).toMatchObject({ format: 'cajati-pos-sqlite-backup', version: 2 });
+    expect(parsed).toMatchObject({ format: 'cajati-pos-sqlite-backup', version: 3 });
+    expect(JSON.parse(file.signature.content)).toMatchObject({
+      version: 2,
+      algorithm: 'Ed25519',
+    });
     expect(calls).toEqual([{ command: 'create_database_backup', args: undefined }]);
   });
 
-  it('decrypts v2 before invoking the native restore with a v1 envelope', async () => {
+  it('decrypts v3 before invoking the native restore with a v1 envelope', async () => {
     const { invoke, calls } = createInvoker(async (command) => {
       if (command === 'create_database_backup') {
         return nativeCreateResult();
@@ -71,7 +77,12 @@ describe('TauriBackupService', () => {
     const service = new TauriBackupService(invoke);
     const file = await service.create(PASSPHRASE);
 
-    const result = await service.restore(file.fileName, file.content, PASSPHRASE);
+    const result = await service.restore(
+      file.fileName,
+      file.content,
+      PASSPHRASE,
+      file.signature.content,
+    );
 
     expect(result).toEqual({
       restoredAt: new Date('2026-12-16T10:05:00.000Z'),
@@ -86,6 +97,31 @@ describe('TauriBackupService', () => {
     if (parsed.version === 1) {
       expect(Array.from(parsed.bytes)).toEqual(Array.from(SAMPLE_BYTES));
     }
+  });
+
+  it('restores with the recovery code when the passphrase is unavailable', async () => {
+    const { invoke, calls } = createInvoker(async (command) => {
+      if (command === 'create_database_backup') {
+        return nativeCreateResult();
+      }
+      return {
+        restoredAt: '2026-12-16T10:05:00.000Z',
+        summary: '3 productos, 2 clientes, 4 ventas.',
+      };
+    });
+    const service = new TauriBackupService(invoke);
+    const file = await service.create(PASSPHRASE);
+
+    const result = await service.restore(
+      file.fileName,
+      file.content,
+      undefined,
+      file.signature.content,
+      file.recoveryCode,
+    );
+
+    expect(result.summary).toContain('3 productos');
+    expect(calls.some((call) => call.command === 'restore_database_backup')).toBe(true);
   });
 
   it('rejects a wrong or missing passphrase without calling native restore', async () => {

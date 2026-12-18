@@ -34,6 +34,10 @@ export const restoreBackupSchema = z.object({
   // Optional because legacy v1 backups are still accepted; encrypted v2 files
   // fail with BACKUP_PASSPHRASE_REQUIRED when omitted.
   passphrase: z.string().max(200).optional(),
+  /** Optional one-time recovery code for v3 backups. */
+  recoveryCode: z.string().max(200).optional(),
+  /** Optional detached `.sig` file content; verified before decrypting. */
+  signatureContent: z.string().min(2).max(8_192).optional(),
 });
 
 export type UpdateBusinessSettingsRequest = z.input<typeof updateBusinessSettingsSchema>;

@@ -9,6 +9,7 @@ import type {
   InventoryMovement,
   Product,
   Sale,
+  SaleReturn,
   User,
 } from '../../../core/domain/entities';
 import { stockDeltaOf } from '../../../core/domain/inventory';
@@ -23,6 +24,7 @@ import type {
   ProductRepository,
   ProductSearchQuery,
   SaleRepository,
+  SaleReturnRepository,
   SettingsRepository,
   ShiftRepository,
   UserRepository,
@@ -36,6 +38,7 @@ export interface InMemoryState {
   customerPayments: CustomerPayment[];
   shifts: CashShift[];
   sales: Sale[];
+  saleReturns: SaleReturn[];
   inventoryMovements: InventoryMovement[];
   cashMovements: CashMovement[];
   auditLogs: AuditLogEntry[];
@@ -119,6 +122,16 @@ class InMemoryCategoryRepository implements CategoryRepository {
 class InMemorySaleRepository implements SaleRepository {
   constructor(private readonly holder: StateHolder) {}
 
+  async findById(id: string): Promise<Sale | null> {
+    const sale = this.holder.state.sales.find((candidate) => candidate.id === id);
+    return sale ? structuredClone(sale) : null;
+  }
+
+  async findByFolio(folio: number): Promise<Sale | null> {
+    const sale = this.holder.state.sales.find((candidate) => candidate.folio === folio);
+    return sale ? structuredClone(sale) : null;
+  }
+
   async findByIdempotencyKey(idempotencyKey: string): Promise<Sale | null> {
     return this.holder.state.sales.find((sale) => sale.idempotencyKey === idempotencyKey) ?? null;
   }
@@ -148,6 +161,56 @@ class InMemorySaleRepository implements SaleRepository {
 
   async save(sale: Sale): Promise<void> {
     this.holder.state.sales.push(structuredClone(sale));
+  }
+
+  async update(sale: Sale): Promise<void> {
+    const index = this.holder.state.sales.findIndex((item) => item.id === sale.id);
+    if (index < 0) {
+      throw new Error(`Venta inexistente: ${sale.id}`);
+    }
+    this.holder.state.sales[index] = structuredClone(sale);
+  }
+}
+
+class InMemorySaleReturnRepository implements SaleReturnRepository {
+  constructor(private readonly holder: StateHolder) {}
+
+  async save(saleReturn: SaleReturn): Promise<void> {
+    this.holder.state.saleReturns.push(structuredClone(saleReturn));
+  }
+
+  async findById(id: string): Promise<SaleReturn | null> {
+    const found = this.holder.state.saleReturns.find((candidate) => candidate.id === id);
+    return found ? structuredClone(found) : null;
+  }
+
+  async listBySaleId(saleId: string): Promise<SaleReturn[]> {
+    return structuredClone(
+      this.holder.state.saleReturns
+        .filter((saleReturn) => saleReturn.saleId === saleId)
+        .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime()),
+    );
+  }
+
+  async listByShiftId(shiftId: string): Promise<SaleReturn[]> {
+    return structuredClone(
+      this.holder.state.saleReturns
+        .filter((saleReturn) => saleReturn.shiftId === shiftId)
+        .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime()),
+    );
+  }
+
+  async listBetween(from: Date, to: Date): Promise<SaleReturn[]> {
+    const fromTime = from.getTime();
+    const toTime = to.getTime();
+    return structuredClone(
+      this.holder.state.saleReturns
+        .filter((saleReturn) => {
+          const time = saleReturn.createdAt.getTime();
+          return time >= fromTime && time <= toTime;
+        })
+        .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime()),
+    );
   }
 }
 
@@ -252,6 +315,13 @@ class InMemoryCustomerRepository implements CustomerRepository {
     }
   }
 
+  async reduceDebt(customerId: string, amountCents: number): Promise<void> {
+    const customer = this.holder.state.customers.find((candidate) => candidate.id === customerId);
+    if (customer) {
+      customer.currentDebtCents = Math.max(0, customer.currentDebtCents - amountCents);
+    }
+  }
+
   async applyPayment(payment: CustomerPayment): Promise<void> {
     const customer = this.holder.state.customers.find(
       (candidate) => candidate.id === payment.customerId,
@@ -352,6 +422,7 @@ function createRepositories(holder: StateHolder): CheckoutRepositories {
     products: new InMemoryProductRepository(holder),
     categories: new InMemoryCategoryRepository(holder),
     sales: new InMemorySaleRepository(holder),
+    saleReturns: new InMemorySaleReturnRepository(holder),
     shifts: new InMemoryShiftRepository(holder),
     customers: new InMemoryCustomerRepository(holder),
     users: new InMemoryUserRepository(holder),

@@ -16,11 +16,13 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { isAppError } from '../../../core/domain/errors';
+import type { SaleReturn } from '../../../core/domain/entities';
 import { formatCents } from '../../../core/domain/money';
 import type { ShiftSummary } from '../../../core/domain/shift';
 import type { CloseShiftResult } from '../../../core/use-cases/shifts/close-shift';
 import { appContainer } from '../../composition-root';
 import { useEscapeKey } from '../../hooks/use-escape-key';
+import { refreshActiveShift } from '../../lib/active-shift';
 import { formatDateTime, formatTime, paymentMethodLabel } from '../../lib/format';
 import { parseMoneyInput } from '../../lib/money-input';
 import { usePosStore } from '../../store/pos-store';
@@ -28,6 +30,7 @@ import { useSessionStore } from '../../store/session-store';
 import { CashMovementModal, type CashMovementKind } from './CashMovementModal';
 import { CloseShiftModal } from './CloseShiftModal';
 import { CutXModal } from './CutXModal';
+import { ShiftSalesModal } from './ShiftSalesModal';
 
 interface ShiftPageProps {
   onGoToPos: () => void;
@@ -37,12 +40,16 @@ const MOVEMENT_LABELS: Record<string, string> = {
   WITHDRAWAL: 'Retiro',
   DEPOSIT: 'Depósito',
   EXPENSE: 'Gasto',
+  SALE_CANCEL: 'Cancelación de venta',
+  SALE_REFUND: 'Reembolso por devolución',
 };
 
 const MOVEMENT_TONE: Record<string, string> = {
   WITHDRAWAL: 'text-warning',
   DEPOSIT: 'text-accent',
   EXPENSE: 'text-danger',
+  SALE_CANCEL: 'text-warning',
+  SALE_REFUND: 'text-danger',
 };
 
 function StatCard({
@@ -125,6 +132,7 @@ export function ShiftPage({ onGoToPos }: ShiftPageProps) {
   const [movementKind, setMovementKind] = useState<CashMovementKind | null>(null);
   const [cutXOpen, setCutXOpen] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
+  const [salesOpen, setSalesOpen] = useState(false);
   const [closedSummary, setClosedSummary] = useState<ShiftSummary | null>(null);
 
   const activeShiftId = activeShift?.id ?? null;
@@ -199,7 +207,24 @@ export function ShiftPage({ onGoToPos }: ShiftPageProps) {
     showNotice('Movimiento de caja registrado.', 'success');
   };
 
-  useEscapeKey(!opening && !movementKind && !cutXOpen && !closeOpen, () => {
+  const handleSaleCancelled = (sale: { folio: number }) => {
+    setSalesOpen(false);
+    void reloadSummary();
+    void refreshActiveShift(userId);
+    showNotice(`Venta #${sale.folio} cancelada.`, 'success');
+  };
+
+  const handleSaleReturned = (sale: { folio: number }, saleReturn: SaleReturn) => {
+    setSalesOpen(false);
+    void reloadSummary();
+    void refreshActiveShift(userId);
+    showNotice(
+      `Devolución registrada en la venta #${sale.folio} por ${formatCents(saleReturn.totalCents)}.`,
+      'success',
+    );
+  };
+
+  useEscapeKey(!opening && !movementKind && !cutXOpen && !closeOpen && !salesOpen, () => {
     setOpeningInput('');
     setOpenError(null);
   });
@@ -359,6 +384,15 @@ export function ShiftPage({ onGoToPos }: ShiftPageProps) {
               className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-xs font-bold text-canvas transition-colors hover:bg-[#34d36f]"
             >
               Ir a caja
+            </button>
+            <button
+              type="button"
+              onClick={() => setSalesOpen(true)}
+              disabled={!summary}
+              className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-line bg-panel px-4 text-xs font-semibold text-ink transition-colors hover:bg-panel-soft disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ReceiptText size={15} aria-hidden="true" />
+              Ventas del turno
             </button>
             <button
               type="button"
@@ -585,8 +619,21 @@ export function ShiftPage({ onGoToPos }: ShiftPageProps) {
                     />
                     <BreakdownRow
                       label="Ventas en efectivo"
-                      value={formatCents(summary.cashSalesCents)}
+                      value={formatCents(summary.cashSalesCents + summary.refundCashCents)}
                     />
+                    {summary.refundCashCents > 0 && (
+                      <BreakdownRow
+                        label="Reembolsos en efectivo"
+                        value={`− ${formatCents(summary.refundCashCents)}`}
+                      />
+                    )}
+                    {summary.returnsCents > 0 && (
+                      <BreakdownRow
+                        label="Devoluciones (netas en ventas)"
+                        value={`− ${formatCents(summary.returnsCents)}`}
+                        muted
+                      />
+                    )}
                     {summary.depositsCents > 0 && (
                       <BreakdownRow
                         label="Depósitos"
@@ -663,6 +710,15 @@ export function ShiftPage({ onGoToPos }: ShiftPageProps) {
           availableCashCents={summary.expectedCashCents}
           onClose={() => setMovementKind(null)}
           onSaved={handleMovementSaved}
+        />
+      )}
+      {salesOpen && (
+        <ShiftSalesModal
+          shiftId={activeShift.id}
+          userId={userId}
+          onClose={() => setSalesOpen(false)}
+          onCancelled={handleSaleCancelled}
+          onReturned={handleSaleReturned}
         />
       )}
       {cutXOpen && summary && (

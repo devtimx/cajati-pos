@@ -305,6 +305,8 @@ describe('CompleteSale', () => {
                 await repositories.customers.addDebt(customerId, amountCents);
                 throw new Error('falló el registro del abono');
               },
+              reduceDebt: (customerId, amountCents) =>
+                repositories.customers.reduceDebt(customerId, amountCents),
             },
           }),
         ),
@@ -419,5 +421,77 @@ describe('CompleteSale manual discounts', () => {
     expect(
       database.state.users.find((user) => user.id === 'user-sofia')?.failedPinAttempts,
     ).toBe(0);
+  });
+});
+
+describe('CompleteSale global discounts', () => {
+  let database: InMemoryDatabase;
+  let useCase: CompleteSale;
+
+  function globalDiscountRequest(overrides: Partial<CheckoutRequest> = {}): CheckoutRequest {
+    return buildRequest({
+      lines: [
+        { productId: 'prod-refresco-cola-600', quantity: 1, discountCents: 0 },
+        { productId: 'prod-galleta-marias-170', quantity: 1, discountCents: 0 },
+      ],
+      globalDiscountCents: 100,
+      payments: [{ method: 'CASH', amountCents: 3_350 }],
+      cashTenderedCents: 3_350,
+      ...overrides,
+    });
+  }
+
+  beforeEach(() => {
+    database = new InMemoryDatabase(createDemoState(FIXED_DATE));
+    const clock = { now: () => FIXED_DATE };
+    const idGenerator = sequentialIds();
+    const authorizeSupervisor = new RealAuthorizeSupervisor({
+      unitOfWork: database,
+      pinHasher: new WebCryptoPinHasher(),
+      clock,
+      idGenerator,
+    });
+    useCase = new CompleteSale({
+      unitOfWork: database,
+      clock,
+      idGenerator,
+      eventBus: new InMemoryEventBus(),
+      authorizeSupervisor,
+    });
+  });
+
+  it('rechaza el descuento global sin autorización de supervisor', async () => {
+    await expect(useCase.execute(globalDiscountRequest())).rejects.toMatchObject({
+      code: 'PERMISSION_DENIED',
+    });
+    expect(database.state.sales).toHaveLength(0);
+    expect(database.state.inventoryMovements).toHaveLength(0);
+  });
+
+  it('prorratea el descuento global en las líneas y audita el descuento', async () => {
+    const result = await useCase.execute(
+      globalDiscountRequest({ authorizerUserId: 'user-sofia', authorizerPin: '9999' }),
+    );
+
+    expect(result.sale.totalCents).toBe(3_350);
+    expect(result.sale.discountCents).toBe(100);
+    expect(result.sale.lines.map((line) => line.discountCents)).toEqual([55, 45]);
+    expect(
+      result.sale.lines.reduce((total, line) => total + line.totalCents, 0),
+    ).toBe(result.sale.totalCents);
+
+    const discountAudit = database.state.auditLogs.find(
+      (entry) => entry.action === 'SALE_DISCOUNT_AUTHORIZED',
+    );
+    expect(discountAudit).toMatchObject({
+      entityId: result.sale.id,
+      userId: 'user-ana',
+      authorizerUserId: 'user-sofia',
+    });
+    expect(JSON.parse(discountAudit?.detailsJson ?? '{}')).toMatchObject({
+      discountCents: 100,
+      manualDiscountCents: 0,
+      globalDiscountCents: 100,
+    });
   });
 });

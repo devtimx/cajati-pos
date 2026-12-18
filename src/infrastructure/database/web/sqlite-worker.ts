@@ -12,6 +12,7 @@ import sqlite3InitModule, {
   type Sqlite3Static,
 } from '@sqlite.org/sqlite-wasm';
 import migrationSql from '../migrations/0000_great_blockbuster.sql?raw';
+import migrationV2Sql from '../migrations/0001_deep_scarecrow.sql?raw';
 import { planMigrations } from './migrations';
 import { validateSqliteSnapshot } from './web-backup-validation';
 import type {
@@ -21,7 +22,10 @@ import type {
   WebSqlResponse,
 } from './protocol';
 
-const MIGRATIONS = [{ version: 1, sql: migrationSql }];
+const MIGRATIONS = [
+  { version: 1, sql: migrationSql },
+  { version: 2, sql: migrationV2Sql },
+];
 
 let sqlite3: Sqlite3Static | null = null;
 let database: Database | null = null;

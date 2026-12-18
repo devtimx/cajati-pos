@@ -6,6 +6,9 @@
 - **Revisión:** 2026-12-16 — nota de estado: puente Rust verificado (compilación, 14 pruebas, ejecutable y migraciones) y respaldo/restauración nativa Tauri implementados; la restauración exige integridad, esquema y administrador activo; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de cierre de riesgos: respaldo SQLite verificado también en web OPFS, validación Zod completa del respaldo demo, sesión de UI sanitizada (`SessionUser`) y refrescada tras restaurar respaldo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de smoke real y corrección: en navegador Chromium con SQLite Wasm y OPFS la cabecera POS mostraba 0 ventas tras recargar/iniciar sesión aunque el turno estuviera abierto; se añadió `hydrateShiftSummary` en `pos-store` y `refreshActiveShift` (login/recarga/restauración) y se verificó `VENTAS 1 / VENDIDO $18.00 / PROMEDIO $18.00` tras recargar y tras restaurar respaldo; prueba en `src/ui/store/pos-store.test.ts`; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de revisión autorizada: respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1; descuentos manuales por línea con PIN ya expuestos en la UI de cobro (afectan el total y el efectivo esperado a través de las ventas registradas, sin cambiar las fórmulas de caja); smoke E2E web OPFS automatizado (`npm run test:e2e`); suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de validación: turno, venta con descuento/PIN, respaldo cifrado y restauración validados en la app Tauri de escritorio vía WebView2 CDP, incluida persistencia tras recarga e reinicio del proceso; guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de revisión autorizada: ventas del turno (`ListShiftSales`) y cancelación total (`CancelSale`) para ventas completadas del turno abierto propio con motivo y PIN de supervisor/administrador; devolución de stock (`RETURN`), reversión de deuda de crédito, validación de efectivo para el reembolso `CASH`, movimiento informativo `SALE_CANCEL` y auditoría `SALE_CANCELLED`; instaladores MSI/NSIS, smoke Tauri y CI; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `cash-shifts` (Control de Caja y Turnos).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 3 (RF-03.1, RF-03.2, RF-03.3).
 - **Depende de:** Módulo 1 (ventas), Módulo 5 (usuarios/roles).
@@ -37,12 +40,15 @@ turno bloquea nuevas ventas sobre ese turno.
 - Corte X de solo lectura: ventas, impuestos, desglose por método de pago y efectivo esperado.
 - Corte Z: conteo ciego, efectivo esperado, diferencia (sobrante/faltante), cierre y auditoría.
 - Bloqueo automático de cobros y movimientos sobre turnos cerrados.
-- Página **Turnos** para operar el ciclo completo desde la UI.
+- Listado de ventas del turno (`ListShiftSales`) y cancelación total de ventas completadas del
+  turno abierto actual (`CancelSale`) con motivo y PIN de supervisor/administrador
+  (actualización 2026-12-17).
+- Página **Turnos** para operar el ciclo completo desde la UI, incluido **Ventas del turno**.
 
 ### Fuera de alcance
 
-- Autenticación por PIN y cambio de usuario en caliente (Módulo 5, siguiente entrega).
-- Cancelaciones y devoluciones (`SALE_CANCEL`).
+- Cancelación de ventas de turnos cerrados o ajenos y devoluciones parciales por ítem (solo
+  existe cancelación total de una venta del turno abierto actual).
 - Arqueo por denominaciones (desglose de billetes/monedas).
 - Reportes históricos y exportación de cortes.
 - Sincronización remota.
@@ -179,9 +185,16 @@ diferencia = efectivo declarado − efectivo esperado
 ```
 
 - Solo se suman pagos `CASH` de ventas `COMPLETED` del turno. El cambio entregado no se suma
-  porque el pago registra el importe aplicado, no el billete recibido.
+  porque el pago registra el importe aplicado, no el billete recibido. Las ventas `CANCELLED`
+  quedan excluidas de `cashSalesOf`.
 - El movimiento `OPENING` se guarda para trazabilidad, pero **no** se suma: el fondo inicial
   ya está representado por `openingCashCents`. Evita doble conteo.
+- Al cancelar una venta con porción `CASH`, `CancelSale` valida que el efectivo esperado actual
+  alcance para el reembolso (`INSUFFICIENT_CASH`) y agrega un movimiento informativo
+  `SALE_CANCEL` por ese importe con `referenceType = 'SALE'` y `referenceId = sale.id`. Ese
+  movimiento **no** se resta en la fórmula porque la venta cancelada deja de sumar en
+  `cashSalesOf`; restarlo otra vez descontaría el reembolso dos veces. Los movimientos
+  `WITHDRAWAL`, `DEPOSIT` y `EXPENSE` conservan su efecto en el esperado.
 - Un retiro o gasto no puede exceder el efectivo esperado disponible al momento.
 - El cierre usa conteo ciego: la UI no muestra el esperado antes de confirmar.
 - `diferencia > 0` es sobrante, `< 0` faltante, `0` cuadre.
@@ -222,7 +235,28 @@ diferencia = efectivo declarado − efectivo esperado
 6. Auditar `SHIFT_CLOSE` con el desglose.
 7. Devolver turno cerrado y resumen.
 
-### 6.5 Flujo de UI
+### 6.5 Cancelación y ventas del turno
+
+1. `ListShiftSales` valida con Zod `shiftId` y `userId`, verifica que el turno pertenezca al
+   usuario (abierto o cerrado) y devuelve sus ventas ordenadas por `createdAt` descendente con
+   desempate por `folio` descendente.
+2. `CancelSale` valida `saleId`, `shiftId`, `userId`, `reason` (3–300 caracteres) y autorización
+   (supervisor/administrador activo con PIN 4–6 dígitos). La autorización corre en su propia
+   transacción para que los intentos fallidos de PIN persistan aunque la cancelación se rechace.
+3. Dentro de la unidad de trabajo, exige que el turno esté `OPEN` y sea del usuario, que la venta
+   exista, pertenezca al mismo turno y esté `COMPLETED` (`SALE_NOT_FOUND`/`SALE_NOT_CANCELLABLE`).
+4. Calcula el efectivo disponible con las ventas/movimientos actuales; si la porción `CASH` de la
+   venta excede el disponible, rechaza con `INSUFFICIENT_CASH` sin escribir.
+5. Aplica en la misma transacción: movimientos `RETURN` por cada línea de producto inventariable,
+   reducción de deuda del cliente por la porción `CREDIT` (con piso 0), movimiento `SALE_CANCEL`,
+   venta `CANCELLED` con `cancelledAt`/`cancelledByUserId`/`cancellationReason`, auditoría
+   `SALE_CANCELLED` (folio, motivo, total, efectivo reembolsado, crédito revertido, devoluciones y
+   disponible) y publicación de `sale.cancelled` tras confirmar.
+6. En la UI, **Turnos → Ventas del turno** muestra las ventas con estado, total y motivo; el botón
+   **Cancelar venta** de una venta completada abre el motivo y la autorización por PIN. Si el
+   efectivo no alcanza o la autorización falla, se muestra el error seguro sin afirmar éxito.
+
+### 6.6 Flujo de UI
 
 1. `App.tsx` hidrata el turno abierto del usuario activo en `useSessionStore`; la navegación
    lateral alterna entre **Caja** y **Turnos**.
@@ -331,6 +365,17 @@ Cuando invoca apertura, movimiento o cierre
 Entonces Zod rechaza la solicitud antes de escribir
 ```
 
+### CA-11 — Cancelación total de venta del turno
+
+```gherkin
+Dada una venta COMPLETED del turno abierto propio con porción en efectivo y/o crédito
+Cuando el cajero la cancela indicando motivo y PIN de supervisor/administrador
+Entonces la venta queda CANCELLED, el stock se devuelve por Kardex RETURN y la deuda se reduce
+Y si el efectivo disponible no alcanza para el reembolso se rechaza con INSUFFICIENT_CASH
+Y se registra SALE_CANCEL informativo, se audita SALE_CANCELLED y se publica sale.cancelled
+Y el efectivo esperado deja de incluir la venta cancelada sin restar SALE_CANCEL dos veces
+```
+
 ---
 
 ## 8. Errores nuevos
@@ -339,8 +384,10 @@ Entonces Zod rechaza la solicitud antes de escribir
 | --- | --- |
 | `SHIFT_ALREADY_OPEN` | El usuario ya tiene un turno abierto |
 | `SHIFT_ACCESS_DENIED` | El turno pertenece a otro usuario |
-| `INSUFFICIENT_CASH` | Retiro/gasto mayor al efectivo disponible |
+| `INSUFFICIENT_CASH` | Retiro/gasto mayor al efectivo disponible o reembolso de cancelación mayor al efectivo esperado |
 | `CASH_MOVEMENT_NOTES_REQUIRED` | Gasto sin motivo |
+| `SALE_NOT_FOUND` | Venta inexistente al cancelar |
+| `SALE_NOT_CANCELLABLE` | Venta de otro turno, ya cancelada o no `COMPLETED` |
 
 ---
 
@@ -372,24 +419,38 @@ Entonces Zod rechaza la solicitud antes de escribir
   `GetShiftSummary` (`hydrateShiftSummary`), acumulación al registrar ventas y reinicio al abrir
   turno/cerrar sesión; la UI lo refresca en login, recarga y restauración con
   `refreshActiveShift`.
-- Estado verificado (actualización 2026-12-16): **148 pruebas en verde** en 20 archivos
-  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `tsc --noEmit`, `npm run build` y build
-  Tauri debug limpios.
-- Flujo de UI verificado en navegador: apertura, venta en efectivo, retiro, depósito, gasto,
-  corte X, cierre Z con faltante, bloqueo de cobro/F1 y reapertura de turno.
+- `src/core/use-cases/checkout/cancel-sale.test.ts`: cancelación total con devolución de stock por
+  `RETURN`, reversión de deuda, validación de efectivo (`INSUFFICIENT_CASH`), movimiento
+  `SALE_CANCEL` informativo, auditoría `SALE_CANCELLED`, evento `sale.cancelled`, rechazo de PIN
+  inválido/venta ajena/ya cancelada/inexistente y listado de ventas del turno más reciente primero.
+- Estado verificado (actualización 2026-12-17): **180 pruebas en verde** en 21 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `tsc --noEmit`, `npm run build`, build Tauri
+  debug, instaladores MSI/NSIS y smoke Tauri de escritorio con reinicio limpios.
+- Smoke E2E web OPFS automatizado (`npm run test:e2e`, `scripts/e2e-smoke.mjs`): apertura de turno
+  con fondo, venta con descuento manual autorizado, venta con descuento global predefinido (10 %),
+  cancelación total con PIN que actualiza stock/efectivo esperado, persistencia del turno abierto y
+  de su resumen tras recargar y tras restaurar un respaldo cifrado con firma `.sig`.
+- Smoke Tauri de escritorio (`scripts/tauri-smoke.mjs`): flujo POS equivalente sobre SQLite nativo
+  y verificación de turno/venta cancelada/motivo/stock tras reiniciar el proceso.
 
 ## 11. Riesgos
 
 1. El adaptador Tauri SQL ya no depende del pool para transacciones: usa la sesión transaccional
    nativa de `specs/001-pos-checkout.md`, verificada en 2026-12-16 con `cargo test --lib` (14
-   pruebas), build Tauri debug y arranque del ejecutable. La UI está conectada al adaptador;
-   `?demo=1` sigue en memoria y pierde datos al recargar.
+   pruebas), build Tauri debug y arranque del ejecutable; el flujo de UI de escritorio (turno,
+   venta con descuento/PIN, respaldo/restauración, recarga y reinicio) se validó el 2026-12-17 vía
+   WebView2 CDP. La UI está conectada al adaptador; `?demo=1` sigue en memoria y pierde datos al
+   recargar.
 2. Actualización 2026-12-16: el login por PIN y roles ya están implementados según
    `specs/005-users-pin-roles.md`; la UI guarda solo `SessionUser` sanitizado y recalcula sesión y
    turno tras restaurar un respaldo. No hay notificación push ni revocación inmediata en UI: un
    cambio de rol/desactivación hecho por otro usuario se rechaza en el siguiente caso de uso.
-3. No hay arqueo por denominaciones ni cancelaciones, por lo que el esperado es una estimación
-   operativa basada en ventas y movimientos registrados.
+3. No hay arqueo por denominaciones; el esperado sigue siendo una estimación operativa basada en
+   ventas y movimientos registrados. La cancelación total (`CancelSale`) aplica solo a ventas del
+   turno abierto actual y no existen devoluciones parciales por ítem ni cancelación de turnos
+   cerrados; el reembolso de la porción `CARD`/`TRANSFER`/`VOUCHER` no genera movimiento de caja
+   (solo se valida el efectivo de la porción `CASH`).
 4. El conteo ciego es una salvaguarda de UI: un usuario con acceso al código o a la base podría
    consultar el esperado antes del cierre. La autorización y auditoría se aplican en el caso de
-   uso, pero la separación de funciones requiere PIN/roles en la siguiente entrega.
+   uso; desde 2026-12-16 los retiros y gastos exigen PIN de supervisor/administrador, pero el
+   esperado sigue siendo consultable por quien tenga acceso a la base de datos.

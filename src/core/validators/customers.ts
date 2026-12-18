@@ -39,6 +39,11 @@ export const deactivateCustomerSchema = z.object({
   customerId: idSchema,
 });
 
+export const reactivateCustomerSchema = z.object({
+  actorUserId: idSchema,
+  customerId: idSchema,
+});
+
 export const customerPaymentSchema = z.object({
   userId: idSchema,
   customerId: idSchema,

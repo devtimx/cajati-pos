@@ -6,6 +6,9 @@
 - **Revisión:** 2026-12-16 — nota de estado: puente Rust verificado (compilación, 14 pruebas, ejecutable y migraciones) y respaldo/restauración nativa Tauri implementados; la restauración exige integridad, esquema y administrador activo; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de cierre de riesgos: respaldo SQLite verificado también en web OPFS, validación Zod completa del respaldo demo y sesión de UI sanitizada; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de smoke real y corrección: en navegador Chromium con SQLite Wasm y OPFS el alta/edición de producto y el ajuste de inventario se mostraban con nombre y categoría correctos; se aliasó `categories.name` como `category_name` en las cuatro consultas de producto de `DrizzleProductRepository` porque ambos adaptadores serializan filas como objetos y colisionaban `products.name`/`categories.name` (regresión en `drizzle-repositories.test.ts` con `node:sqlite`); suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de revisión autorizada: respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1 en Tauri, web OPFS y demo; descuentos manuales por línea con PIN en la UI de cobro; smoke E2E web OPFS automatizado (`npm run test:e2e`) que cubre alta de producto, entrada de inventario y persistencia; suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de validación: alta de producto y ajuste de Kardex validados en la app Tauri de escritorio vía WebView2 CDP, con persistencia tras recarga, reinicio y restauración de respaldo; guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de revisión autorizada: exportación CSV con diálogo nativo de guardado/lectura en Tauri (`plugin-dialog` + `plugin-fs`, permisos mínimos) y fallback web, con mensajes honestos al cancelar/fallar; las cancelaciones totales de venta devuelven stock mediante movimientos Kardex `RETURN` con `referenceType = 'SALE'`; instaladores MSI/NSIS, smoke Tauri y CI; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `inventory` (Catálogo e Inventario).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 2 (RF-02.1, RF-02.2, RF-02.3, RF-02.4).
 - **Depende de:** Módulo 1 (ventas generan movimientos `OUT_SALE`), Módulo 5 (roles).
@@ -39,8 +42,11 @@ una proyección derivada que se actualiza en la misma transacción que el movimi
   stock mínimo, control de inventario, claves SAT (`satProductKey`, `satUnitKey`).
 - Categorías resueltas por nombre sin distinguir mayúsculas; si no existen se crean.
 - Ajustes manuales de Kardex: `IN_PURCHASE`, `ADJUSTMENT` (con signo; negativo = merma/robo) y
-  `RETURN`; `OUT_SALE` queda reservado al cobro.
+  `RETURN`; `OUT_SALE` queda reservado al cobro y las cancelaciones totales de venta generan
+  `RETURN` de forma automática.
 - Importación CSV con validación completa y rechazo atómico; exportación CSV del catálogo completo.
+  El guardado/lectura usa diálogo nativo en Tauri (o descarga/input en navegador) y una
+  cancelación del diálogo muestra un aviso honesto sin afirmar que el archivo se guardó.
 - Página **Inventario** para consultar, buscar, crear/editar/baja, ajustar stock, ver Kardex,
   importar y exportar.
 
@@ -464,15 +470,17 @@ trabajo.
   - Importación CSV: creación/actualización, categorías, movimientos `IMPORT`, rechazo atómico
     con filas inválidas, encabezados incompletos, SKU repetidos, stock negativo, comillas/comas/
     saltos de línea escapados y export/reimportación del catálogo completo.
-- Estado verificado de la suite completa (actualización 2026-12-16): **148 pruebas en verde** en
-  20 archivos (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit` y
-  `npm run build` limpios.
+- Estado verificado de la suite completa (actualización 2026-12-17): **180 pruebas en verde** en
+  21 archivos (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit`, `npm run
+  build`, build Tauri debug/release, instaladores MSI/NSIS y smoke Tauri limpios.
 - `src/infrastructure/repositories/drizzle/drizzle-repositories.test.ts` (regresión con
   `node:sqlite`): el join de producto devuelve `products.name` como nombre y `categories.name`
   como categoría (`category_name`), sin colisión en filas-objeto.
-- Flujo de UI no automatizado en Vitest (entorno Node); smoke manual en navegador real verificado
-  el 2026-12-16 (alta/edición de producto, ajuste de Kardex y persistencia tras recargar), sin
-  automatización en CI.
+- Smoke E2E web OPFS automatizado (`npm run test:e2e`, `scripts/e2e-smoke.mjs`): en Chrome/Edge
+  headless crea producto, registra entrada de inventario (Kardex), abre turno, vende con descuentos
+  autorizados y cancela una venta con devolución de stock, y verifica persistencia del catálogo tras
+  recargar y restaurar un respaldo cifrado con firma `.sig`. El flujo de UI de inventario no se
+  ejecuta dentro de Vitest (entorno Node).
 
 ---
 
@@ -485,8 +493,11 @@ trabajo.
    `specs/001-pos-checkout.md` implementa `BEGIN IMMEDIATE` sobre una conexión dedicada del pool
    Rust único. Verificado 2026-12-16: `cargo test --lib` (14 pruebas), `cargo check`, build Tauri
    debug y arranque del ejecutable con base nueva en WAL e `integrity_check = ok`. La UI está
-   conectada al adaptador (SQLite Wasm/OPFS en web, nativo en Tauri; `?demo=1` en memoria);
-   queda pendiente validar el flujo completo en escritorio/móvil.
+   conectada al adaptador (SQLite Wasm/OPFS en web, nativo en Tauri; `?demo=1` en memoria). El
+   alta de producto y el ajuste de Kardex se validaron en la app Tauri de escritorio el 2026-12-17
+   vía WebView2 CDP (incluida persistencia tras recargar, reiniciar y restaurar respaldo); el
+   guardado nativo SAF del CSV se validó el 2026-12-17 en emulador Android API 37 (incluida la
+   cancelación del diálogo con aviso honesto y sin archivo escrito; validación manual, no CI).
 3. **Sin reactivación de productos.** La baja lógica es terminal en la UI y no existe caso de uso
    `ReactivateProduct`; la importación CSV puede actualizar un producto inactivo pero conserva
    `active = false`.

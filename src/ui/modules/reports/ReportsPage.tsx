@@ -2,6 +2,7 @@ import {
   BadgeDollarSign,
   ChartColumn,
   CircleAlert,
+  Download,
   LoaderCircle,
   Package,
   ReceiptText,
@@ -10,11 +11,12 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { SalesReport } from '../../../core/domain/reporting';
+import { salesReportToCsv, type SalesReport } from '../../../core/domain/reporting';
 import type { SessionUser } from '../../store/session-store';
 import { isAppError } from '../../../core/domain/errors';
 import { formatCents } from '../../../core/domain/money';
 import { appContainer } from '../../composition-root';
+import { saveTextFile } from '../../lib/download';
 import { formatDateTime, formatQuantity, paymentMethodLabel } from '../../lib/format';
 
 interface ReportsPageProps {
@@ -131,6 +133,9 @@ export function ReportsPage({ user }: ReportsPageProps) {
   const [report, setReport] = useState<SalesReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const load = useCallback(
     async (from: Date, to: Date) => {
@@ -185,6 +190,29 @@ export function ReportsPage({ user }: ReportsPageProps) {
     }
     setPreset('custom');
     void load(from, to);
+  };
+
+  const exportCsv = async () => {
+    if (!report || exporting) {
+      return;
+    }
+    setExporting(true);
+    setExportError(null);
+    setExportNotice(null);
+    try {
+      const stamp = toDateInput(report.to);
+      const fileName = `reporte-ventas-${stamp}.csv`;
+      const saved = await saveTextFile(fileName, salesReportToCsv(report), 'text/csv');
+      if (saved.status === 'cancelled') {
+        setExportError('Guardado cancelado. El archivo CSV no se escribió.');
+        return;
+      }
+      setExportNotice(`Reporte exportado: ${fileName}`);
+    } catch (caught) {
+      setExportError(errorMessage(caught, 'No se pudo exportar el reporte a CSV.'));
+    } finally {
+      setExporting(false);
+    }
   };
 
   if (!canView) {
@@ -267,12 +295,41 @@ export function ReportsPage({ user }: ReportsPageProps) {
               <RefreshCw size={13} aria-hidden="true" />
             </button>
           </div>
+          <button
+            type="button"
+            onClick={() => void exportCsv()}
+            disabled={!report || loading || exporting}
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-line bg-panel px-3 text-[11px] font-semibold text-ink transition-colors hover:bg-panel-soft disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {exporting ? (
+              <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Download size={14} aria-hidden="true" />
+            )}
+            Exportar CSV
+          </button>
         </div>
       </header>
 
       {error && (
         <div className="rounded-2xl border border-danger/30 bg-danger/5 px-4 py-3 text-xs text-danger">
           {error}
+        </div>
+      )}
+      {exportError && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-danger/30 bg-danger/5 px-4 py-2.5 text-xs text-danger"
+        >
+          {exportError}
+        </div>
+      )}
+      {exportNotice && (
+        <div
+          role="status"
+          className="rounded-2xl border border-accent/30 bg-accent/5 px-4 py-2.5 text-xs text-accent"
+        >
+          {exportNotice}
         </div>
       )}
 
@@ -287,7 +344,11 @@ export function ReportsPage({ user }: ReportsPageProps) {
             <MetricCard
               label="Ventas netas"
               value={formatCents(report.netSalesCents)}
-              hint={`Bruto ${formatCents(report.grossSalesCents)}`}
+              hint={
+                report.returnsCents > 0
+                  ? `Bruto ${formatCents(report.grossSalesCents)} · Dev. ${formatCents(report.returnsCents)}`
+                  : `Bruto ${formatCents(report.grossSalesCents)}`
+              }
               icon={Wallet}
               tone="accent"
             />
@@ -318,6 +379,9 @@ export function ReportsPage({ user }: ReportsPageProps) {
                 <h2 className="text-sm font-bold text-ink">Formas de pago</h2>
                 <span className="text-[10px] text-subtle">
                   Descuentos {formatCents(report.discountCents)}
+                  {report.returnsCents > 0
+                    ? ` · Devoluciones ${formatCents(report.returnsCents)}`
+                    : ''}
                 </span>
               </div>
               <ul className="mt-3 space-y-2.5">

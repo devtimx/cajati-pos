@@ -4,6 +4,7 @@ import type {
   CashShift,
   PaymentMethod,
   Sale,
+  SaleReturn,
 } from './entities';
 
 export const PAYMENT_METHOD_ORDER: readonly PaymentMethod[] = [
@@ -33,6 +34,10 @@ export interface ShiftSummary {
   withdrawalsCents: number;
   depositsCents: number;
   expensesCents: number;
+  /** Partial returns processed during the shift. */
+  returnsCents: number;
+  /** Cash refunded through `SALE_REFUND` movements (partial returns and cross-shift cancellations). */
+  refundCashCents: number;
   expectedCashCents: number;
   generatedAt: Date;
 }
@@ -66,7 +71,8 @@ export function calculateExpectedCash(
     cashSalesOf(sales) +
     sumMovements(movements, 'DEPOSIT') -
     sumMovements(movements, 'WITHDRAWAL') -
-    sumMovements(movements, 'EXPENSE')
+    sumMovements(movements, 'EXPENSE') -
+    sumMovements(movements, 'SALE_REFUND')
   );
 }
 
@@ -75,13 +81,20 @@ export function summarizeShift(
   sales: readonly Sale[],
   movements: readonly CashMovement[],
   generatedAt: Date,
+  saleReturns: readonly SaleReturn[] = [],
 ): ShiftSummary {
   const completedSales = sales.filter((sale) => sale.status === 'COMPLETED');
+  // `SALE_CANCEL` is informational: cancelled sales are already excluded from
+  // the completed totals and from `cashSalesOf`, so it must never be summed
+  // again by `calculateExpectedCash`. `SALE_REFUND` is a real cash outflow and
+  // is explicitly subtracted.
   const operationalMovements = movements.filter(
     (movement) =>
       movement.type === 'WITHDRAWAL' ||
       movement.type === 'DEPOSIT' ||
-      movement.type === 'EXPENSE',
+      movement.type === 'EXPENSE' ||
+      movement.type === 'SALE_CANCEL' ||
+      movement.type === 'SALE_REFUND',
   );
 
   const paymentTotals = new Map<PaymentMethod, ShiftPaymentTotal>();
@@ -97,15 +110,34 @@ export function summarizeShift(
       }
     }
   }
+  for (const saleReturn of saleReturns) {
+    for (const payment of saleReturn.payments) {
+      const entry = paymentTotals.get(payment.method);
+      if (entry) {
+        entry.count -= 1;
+        entry.amountCents -= payment.amountCents;
+      }
+    }
+  }
+
+  const returnsCents = saleReturns.reduce((total, saleReturn) => total + saleReturn.totalCents, 0);
+  const refundCashCents = sumMovements(operationalMovements, 'SALE_REFUND');
 
   return {
     shift,
     salesCount: completedSales.length,
-    grossSalesCents: completedSales.reduce((total, sale) => total + sale.totalCents, 0),
-    cashSalesCents: cashSalesOf(completedSales),
-    taxIvaCents: completedSales.reduce((total, sale) => total + sale.taxIvaCents, 0),
-    taxIepsCents: completedSales.reduce((total, sale) => total + sale.taxIepsCents, 0),
-    discountCents: completedSales.reduce((total, sale) => total + sale.discountCents, 0),
+    grossSalesCents:
+      completedSales.reduce((total, sale) => total + sale.totalCents, 0) - returnsCents,
+    cashSalesCents: cashSalesOf(completedSales) - refundCashCents,
+    taxIvaCents:
+      completedSales.reduce((total, sale) => total + sale.taxIvaCents, 0) -
+      saleReturns.reduce((total, saleReturn) => total + saleReturn.taxIvaCents, 0),
+    taxIepsCents:
+      completedSales.reduce((total, sale) => total + sale.taxIepsCents, 0) -
+      saleReturns.reduce((total, saleReturn) => total + saleReturn.taxIepsCents, 0),
+    discountCents:
+      completedSales.reduce((total, sale) => total + sale.discountCents, 0) -
+      saleReturns.reduce((total, saleReturn) => total + saleReturn.discountCents, 0),
     payments: PAYMENT_METHOD_ORDER.map(
       (method) => paymentTotals.get(method) ?? { method, count: 0, amountCents: 0 },
     ),
@@ -113,6 +145,8 @@ export function summarizeShift(
     withdrawalsCents: sumMovements(operationalMovements, 'WITHDRAWAL'),
     depositsCents: sumMovements(operationalMovements, 'DEPOSIT'),
     expensesCents: sumMovements(operationalMovements, 'EXPENSE'),
+    returnsCents,
+    refundCashCents,
     expectedCashCents: calculateExpectedCash(shift, completedSales, operationalMovements),
     generatedAt,
   };

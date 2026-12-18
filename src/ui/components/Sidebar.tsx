@@ -52,9 +52,16 @@ interface SidebarProps {
   user: SessionUser;
   onNavigate: (id: ModuleId) => void;
   onLogout: () => void;
+  onOpenAccount: () => void;
 }
 
-export function Sidebar({ activeId, user, onNavigate, onLogout }: SidebarProps) {
+export function Sidebar({
+  activeId,
+  user,
+  onNavigate,
+  onLogout,
+  onOpenAccount,
+}: SidebarProps) {
   const items = NAV_ITEMS.filter((item) => !item.adminOnly || user.role === 'ADMIN');
 
   return (
@@ -106,13 +113,29 @@ export function Sidebar({ activeId, user, onNavigate, onLogout }: SidebarProps) 
       </nav>
 
       <div className="hidden lg:flex lg:flex-col lg:items-center lg:gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-full border border-line bg-panel-soft text-muted">
+        <button
+          type="button"
+          onClick={onOpenAccount}
+          aria-label="Mi cuenta"
+          title="Mi cuenta"
+          className="flex h-10 w-10 items-center justify-center rounded-full border border-line bg-panel-soft text-muted transition-colors hover:border-accent/40 hover:text-accent"
+        >
           <CircleUserRound size={19} aria-hidden="true" />
-        </div>
+        </button>
         <div className="text-center">
           <p className="text-[10px] font-semibold text-ink">{user.name}</p>
           <p className="mt-0.5 text-[9px] text-subtle">{ROLE_LABELS[user.role]}</p>
         </div>
+        <button
+          type="button"
+          onClick={onOpenAccount}
+          aria-label="Mi cuenta"
+          title="Mi cuenta"
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-line bg-panel-soft px-2 py-2 text-[10px] font-semibold text-muted transition-colors hover:text-accent"
+        >
+          <CircleUserRound size={14} aria-hidden="true" />
+          Mi cuenta
+        </button>
         <button
           type="button"
           onClick={onLogout}
@@ -124,15 +147,26 @@ export function Sidebar({ activeId, user, onNavigate, onLogout }: SidebarProps) 
         </button>
       </div>
 
-      <button
-        type="button"
-        onClick={onLogout}
-        aria-label="Cerrar sesión"
-        className="flex items-center gap-1.5 rounded-full border border-line bg-panel-soft px-2.5 py-1.5 text-[10px] font-semibold text-muted transition-colors hover:text-danger lg:hidden"
-      >
-        <Store size={14} className="text-accent" aria-hidden="true" />
-        Salir
-      </button>
+      <div className="flex items-center gap-1.5 lg:hidden">
+        <button
+          type="button"
+          onClick={onOpenAccount}
+          aria-label="Mi cuenta"
+          className="flex items-center gap-1.5 rounded-full border border-line bg-panel-soft px-2.5 py-1.5 text-[10px] font-semibold text-muted"
+        >
+          <CircleUserRound size={14} aria-hidden="true" />
+          Mi cuenta
+        </button>
+        <button
+          type="button"
+          onClick={onLogout}
+          aria-label="Cerrar sesión"
+          className="flex items-center gap-1.5 rounded-full border border-line bg-panel-soft px-2.5 py-1.5 text-[10px] font-semibold text-muted transition-colors hover:text-danger"
+        >
+          <Store size={14} className="text-accent" aria-hidden="true" />
+          Salir
+        </button>
+      </div>
 
       <div className="hidden lg:block" aria-hidden="true">
         <ReceiptText size={16} className="text-line" />

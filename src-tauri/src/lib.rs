@@ -5,6 +5,11 @@ mod db;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Native save/open dialogs grant the selected path to the fs scope,
+        // which lets the webview write backups/CSV and read backup files on
+        // desktop and Android (SAF content URIs) without broad fs access.
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             // The Rust bridge owns the only SQLite pool: it runs migrations,
             // serves app statements/transactions and backs up/restores the file.

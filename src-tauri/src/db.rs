@@ -59,7 +59,7 @@ const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Tables that every restorable snapshot must contain. Kept in sync with the
 /// Drizzle schema; the restore validation rejects partial or foreign files.
-const REQUIRED_TABLES: [&str; 13] = [
+const REQUIRED_TABLES: [&str; 16] = [
     "app_settings",
     "audit_logs",
     "cash_movements",
@@ -71,6 +71,9 @@ const REQUIRED_TABLES: [&str; 13] = [
     "products",
     "sale_items",
     "sale_payments",
+    "sale_return_items",
+    "sale_return_payments",
+    "sale_returns",
     "sales",
     "users",
 ];
@@ -918,12 +921,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(users_table.as_deref(), Some("users"));
-        let version: i64 =
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(version, 1);
+        let version: i64 = sqlx::query_scalar(
+            "SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(version, 2);
+        let sale_returns_table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sale_returns'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(sale_returns_table.as_deref(), Some("sale_returns"));
         let dir = db.dir.clone();
         db.cleanup().await;
 
@@ -933,7 +944,7 @@ mod tests {
             .fetch_one(&reopened)
             .await
             .unwrap();
-        assert_eq!(migrations, 1);
+        assert_eq!(migrations, 2);
         reopened.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

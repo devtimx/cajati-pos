@@ -86,22 +86,27 @@ export function PosPage() {
     return () => window.clearInterval(timer);
   }, []);
 
-  useEffect(
-    () =>
-      appContainer.eventBus.subscribe('sale.completed', (event) => {
-        void reload();
-        const lowStock = event.payload.lowStockProducts;
-        if (lowStock.length > 0) {
-          const names = lowStock
-            .slice(0, 2)
-            .map((product) => product.name)
-            .join(', ');
-          const extra = lowStock.length > 2 ? ` y ${lowStock.length - 2} más` : '';
-          showNotice(`Stock bajo después de la venta: ${names}${extra}.`, 'info');
-        }
-      }),
-    [reload, showNotice],
-  );
+  useEffect(() => {
+    const unsubscribeCompleted = appContainer.eventBus.subscribe('sale.completed', (event) => {
+      void reload();
+      const lowStock = event.payload.lowStockProducts;
+      if (lowStock.length > 0) {
+        const names = lowStock
+          .slice(0, 2)
+          .map((product) => product.name)
+          .join(', ');
+        const extra = lowStock.length > 2 ? ` y ${lowStock.length - 2} más` : '';
+        showNotice(`Stock bajo después de la venta: ${names}${extra}.`, 'info');
+      }
+    });
+    const unsubscribeCancelled = appContainer.eventBus.subscribe('sale.cancelled', () => {
+      void reload();
+    });
+    return () => {
+      unsubscribeCompleted();
+      unsubscribeCancelled();
+    };
+  }, [reload, showNotice]);
 
   const categories = useMemo(() => {
     const byId = new Map<string, { id: string; name: string; count: number }>();
@@ -405,6 +410,7 @@ export function PosPage() {
         <PaymentModal
           totalCents={totals.totalCents}
           discountCents={totals.discountCents}
+          globalDiscountCents={totals.globalDiscountCents}
           shiftId={activeShift.id}
           onClose={closePayment}
         />

@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createDemoState } from '../../../infrastructure/database/demo-seed';
 import { InMemoryDatabase } from '../../../infrastructure/repositories/in-memory/in-memory-database';
 import { InMemoryEventBus } from '../../events/in-memory-event-bus';
+import { WebCryptoPinHasher } from '../../../infrastructure/security/webcrypto-pin-hasher';
 import { CompleteSale } from '../checkout/complete-sale';
-import type { AuthorizeSupervisor } from '../security/authorize-supervisor';
+import { ReturnSale } from '../checkout/return-sale';
+import { AuthorizeSupervisor } from '../security/authorize-supervisor';
 import { GetSalesReport } from './get-sales-report';
 
 const FIXED_DATE = new Date('2026-12-15T12:00:00.000Z');
@@ -15,16 +17,11 @@ function sequentialIds() {
   };
 }
 
-const authorizeStub = {
-  execute: async () => {
-    throw new Error('No se esperaba autorización en esta prueba.');
-  },
-} as unknown as AuthorizeSupervisor;
-
 describe('sales report', () => {
   let database: InMemoryDatabase;
   let now: Date;
   let checkout: CompleteSale;
+  let returnSale: ReturnSale;
   let getReport: GetSalesReport;
 
   beforeEach(() => {
@@ -32,12 +29,25 @@ describe('sales report', () => {
     now = FIXED_DATE;
     const clock = { now: () => now };
     const idGenerator = sequentialIds();
+    const authorizeSupervisor = new AuthorizeSupervisor({
+      unitOfWork: database,
+      pinHasher: new WebCryptoPinHasher(10_000),
+      clock,
+      idGenerator,
+    });
     checkout = new CompleteSale({
       unitOfWork: database,
       clock,
       idGenerator,
       eventBus: new InMemoryEventBus(),
-      authorizeSupervisor: authorizeStub,
+      authorizeSupervisor,
+    });
+    returnSale = new ReturnSale({
+      unitOfWork: database,
+      clock,
+      idGenerator,
+      eventBus: new InMemoryEventBus(),
+      authorizeSupervisor,
     });
     getReport = new GetSalesReport({ unitOfWork: database, clock });
   });
@@ -131,6 +141,52 @@ describe('sales report', () => {
     expect(report.lowStockProducts.map((product) => product.id)).toEqual([
       'prod-jabon-barra-400',
     ]);
+  });
+
+  it('netea devoluciones parciales en ventas brutas, impuestos, pagos y top productos', async () => {
+    now = new Date('2026-12-15T11:00:00.000Z');
+    const { sale } = await checkout.execute({
+      idempotencyKey: 'report-return-sale-001',
+      shiftId: 'shift-ana-001',
+      userId: 'user-ana',
+      lines: [{ productId: 'prod-refresco-cola-600', quantity: 2, discountCents: 0 }],
+      payments: [{ method: 'CASH', amountCents: 3_800 }],
+      cashTenderedCents: 3_800,
+    });
+
+    await returnSale.execute({
+      saleId: sale.id,
+      shiftId: 'shift-ana-001',
+      userId: 'user-ana',
+      reason: 'Producto dañado',
+      lines: [{ saleLineId: sale.lines[0]!.id, quantity: 1 }],
+      authorizerUserId: 'user-sofia',
+      authorizerPin: '9999',
+    });
+
+    const report = await getReport.execute({
+      actorUserId: 'user-admin',
+      from: new Date('2026-12-15T00:00:00.000Z'),
+      to: new Date('2026-12-15T23:59:59.999Z'),
+    });
+
+    expect(report.salesCount).toBe(1);
+    expect(report.returnsCents).toBe(1_900);
+    expect(report.grossSalesCents).toBe(1_900);
+    expect(report.cashSalesCents).toBe(1_900);
+    const storedReturn = database.state.saleReturns[0]!;
+    expect(report.netSalesCents).toBe(sale.subtotalCents - storedReturn.subtotalCents);
+    expect(report.taxIvaCents).toBe(sale.taxIvaCents - storedReturn.taxIvaCents);
+    expect(report.taxIepsCents).toBe(sale.taxIepsCents - storedReturn.taxIepsCents);
+    expect(report.payments.find((payment) => payment.method === 'CASH')).toMatchObject({
+      count: 0,
+      amountCents: 1_900,
+    });
+    expect(report.topProducts[0]).toMatchObject({
+      productId: 'prod-refresco-cola-600',
+      quantity: 1,
+      revenueCents: 1_900,
+    });
   });
 
   it('exige rol de administrador o supervisor', async () => {

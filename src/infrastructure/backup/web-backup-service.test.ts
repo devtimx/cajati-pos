@@ -43,7 +43,7 @@ function createService(overrides: Partial<WebBackupDatabaseClient> = {}) {
 }
 
 describe('WebBackupService', () => {
-  it('creates an encrypted v2 envelope without exposing database bytes', async () => {
+  it('creates a v3 envelope with passphrase and recovery wraps without exposing database bytes', async () => {
     const { service, calls } = createService();
 
     const file = await service.create(PASSPHRASE);
@@ -52,6 +52,8 @@ describe('WebBackupService', () => {
     expect(file.fileName).toBe('cajati-pos-2026-12-16-10-20-30.json');
     expect(file.mimeType).toBe('application/json');
     expect(file.content).not.toContain(PASSPHRASE);
+    expect(file.content).not.toContain(file.recoveryCode);
+    expect(file.recoveryCode).toMatch(/^[A-Z2-9]{4}(-[A-Z2-9]{4}){7}$/);
     expect(file.content).not.toContain(serializeSqliteBackup(SAMPLE_BYTES, FIXED_DATE).database);
     const parsed = JSON.parse(file.content) as {
       format: string;
@@ -61,37 +63,59 @@ describe('WebBackupService', () => {
         cipher: string;
         kdf: string;
         iterations: number;
-        salt: string;
         iv: string;
         ciphertext: string;
+        passphraseWrap: { kdf: string; iterations: number; salt: string; iv: string; wrappedKey: string };
+        recoveryWrap: { kdf: string; iterations: number; salt: string; iv: string; wrappedKey: string };
       };
     };
     expect(parsed).toMatchObject({
       format: SQLITE_BACKUP_FORMAT,
-      version: 2,
+      version: 3,
       exportedAt: FIXED_DATE.toISOString(),
       encrypted: {
         cipher: 'AES-256-GCM',
         kdf: 'PBKDF2-HMAC-SHA256',
         iterations: 600_000,
+        passphraseWrap: { kdf: 'PBKDF2-HMAC-SHA256', iterations: 600_000 },
+        recoveryWrap: { kdf: 'PBKDF2-HMAC-SHA256', iterations: 600_000 },
       },
     });
-    expect(parsed.encrypted.salt).not.toBe(parsed.encrypted.iv);
+    expect(parsed.encrypted.iv).not.toBe(parsed.encrypted.passphraseWrap.iv);
+    expect(parsed.encrypted.passphraseWrap.salt).not.toBe(parsed.encrypted.recoveryWrap.salt);
     expect(parsed.encrypted.ciphertext.length).toBeGreaterThan(0);
+    const signature = JSON.parse(file.signature.content) as {
+      version: number;
+      algorithm: string;
+      publicKey: string;
+      fingerprint: string;
+    };
+    expect(signature).toMatchObject({ version: 2, algorithm: 'Ed25519' });
+    expect(signature.publicKey).not.toHaveLength(0);
+    expect(signature.fingerprint).not.toHaveLength(0);
   });
 
-  it('uses a fresh salt and IV for every backup', async () => {
+  it('uses fresh salts, IVs, DEKs and recovery codes for every backup', async () => {
     const { service } = createService();
-    const first = JSON.parse((await service.create(PASSPHRASE)).content) as {
-      encrypted: { salt: string; iv: string; ciphertext: string };
+    const firstFile = await service.create(PASSPHRASE);
+    const secondFile = await service.create(PASSPHRASE);
+    const first = JSON.parse(firstFile.content) as {
+      encrypted: {
+        iv: string;
+        ciphertext: string;
+        passphraseWrap: { salt: string; iv: string; wrappedKey: string };
+        recoveryWrap: { salt: string; iv: string; wrappedKey: string };
+      };
     };
-    const second = JSON.parse((await service.create(PASSPHRASE)).content) as {
-      encrypted: { salt: string; iv: string; ciphertext: string };
-    };
+    const second = JSON.parse(secondFile.content) as typeof first;
 
-    expect(first.encrypted.salt).not.toBe(second.encrypted.salt);
+    expect(first.encrypted.passphraseWrap.salt).not.toBe(second.encrypted.passphraseWrap.salt);
     expect(first.encrypted.iv).not.toBe(second.encrypted.iv);
     expect(first.encrypted.ciphertext).not.toBe(second.encrypted.ciphertext);
+    expect(first.encrypted.recoveryWrap.wrappedKey).not.toBe(
+      second.encrypted.recoveryWrap.wrappedKey,
+    );
+    expect(firstFile.recoveryCode).not.toBe(secondFile.recoveryCode);
   });
 
   it('decrypts and restores the original SQLite bytes', async () => {
@@ -106,6 +130,40 @@ describe('WebBackupService', () => {
     });
     expect(calls.filter((call) => call.method === 'import')).toHaveLength(1);
     expect(Array.from(calls.at(-1)?.bytes ?? [])).toEqual(Array.from(SAMPLE_BYTES));
+  });
+
+  it('restores with the one-time recovery code without the passphrase, and verifies the signature alone', async () => {
+    const { service, calls } = createService();
+    const file = await service.create(PASSPHRASE);
+    const lowerWithoutHyphens = file.recoveryCode.toLowerCase().replace(/-/g, '');
+
+    const result = await service.restore(
+      file.fileName,
+      file.content,
+      undefined,
+      file.signature.content,
+      `  ${lowerWithoutHyphens}  `,
+    );
+
+    expect(result.summary).toContain('12 productos');
+    expect(Array.from(calls.at(-1)?.bytes ?? [])).toEqual(Array.from(SAMPLE_BYTES));
+
+    const wrong = await caughtError(
+      service.restore(
+        file.fileName,
+        file.content,
+        undefined,
+        file.signature.content,
+        'AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA',
+      ),
+    );
+    expect(wrong.code).toBe('INVALID_BACKUP_RECOVERY_CODE');
+    expect(wrong.message).not.toContain('AAAA');
+
+    const malformed = await caughtError(
+      service.restore(file.fileName, file.content, undefined, undefined, 'codigo-invalido'),
+    );
+    expect(malformed.code).toBe('INVALID_BACKUP_RECOVERY_CODE');
   });
 
   it('still restores legacy v1 unencrypted envelopes without a passphrase', async () => {
@@ -147,6 +205,20 @@ describe('WebBackupService', () => {
     const header = await caughtError(service.restore(file.fileName, tamperedHeader, PASSPHRASE));
     expect(header.code).toBe('INVALID_BACKUP_PASSPHRASE');
 
+    const wrap = (parsed.encrypted as unknown as {
+      passphraseWrap: { wrappedKey: string };
+    }).passphraseWrap;
+    const tamperedKey = `${wrap.wrappedKey[0] === 'A' ? 'B' : 'A'}${wrap.wrappedKey.slice(1)}`;
+    const tamperedWrap = JSON.stringify({
+      ...parsed,
+      encrypted: {
+        ...parsed.encrypted,
+        passphraseWrap: { ...wrap, wrappedKey: tamperedKey },
+      },
+    });
+    const wrapped = await caughtError(service.restore(file.fileName, tamperedWrap, PASSPHRASE));
+    expect(wrapped.code).toBe('INVALID_BACKUP_PASSPHRASE');
+
     expect(calls.filter((call) => call.method === 'import')).toHaveLength(0);
   });
 
@@ -163,7 +235,7 @@ describe('WebBackupService', () => {
     const invalidContents = [
       '{no es json',
       JSON.stringify({ format: 'otro', version: 1, encoding: 'base64', database: 'AAAA' }),
-      JSON.stringify({ format: SQLITE_BACKUP_FORMAT, version: 3, encoding: 'base64', database: 'AAAA' }),
+      JSON.stringify({ format: SQLITE_BACKUP_FORMAT, version: 4, encoding: 'base64', database: 'AAAA' }),
       JSON.stringify({ format: SQLITE_BACKUP_FORMAT, version: 1, encoding: 'hex', database: 'AAAA' }),
       JSON.stringify({ format: SQLITE_BACKUP_FORMAT, version: 1, encoding: 'base64', database: 'no base64!' }),
       JSON.stringify({ format: SQLITE_BACKUP_FORMAT, version: 1, encoding: 'base64', database: '' }),
@@ -177,7 +249,25 @@ describe('WebBackupService', () => {
       }),
       JSON.stringify({
         ...parsed,
-        encrypted: { ...parsed.encrypted, salt: 'AAAA' },
+        encrypted: {
+          ...parsed.encrypted,
+          passphraseWrap: {
+            ...(parsed.encrypted as unknown as { passphraseWrap: Record<string, unknown> })
+              .passphraseWrap,
+            salt: 'AAAA',
+          },
+        },
+      }),
+      JSON.stringify({
+        ...parsed,
+        encrypted: {
+          ...parsed.encrypted,
+          recoveryWrap: {
+            ...(parsed.encrypted as unknown as { recoveryWrap: Record<string, unknown> })
+              .recoveryWrap,
+            iterations: 1_000,
+          },
+        },
       }),
       JSON.stringify({ ...parsed, version: 2, encrypted: 'no-es-objeto' }),
       ' '.repeat(MAX_SQLITE_BACKUP_CONTENT_CHARS + 1),

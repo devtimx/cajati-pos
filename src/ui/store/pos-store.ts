@@ -1,10 +1,12 @@
 import { create } from 'zustand';
+import type { CartLineInput } from '../../core/domain/cart';
 import type { Product, Sale } from '../../core/domain/entities';
 import { divideRoundHalfUp, toQuantityMilli } from '../../core/domain/money';
 
 export interface CartEntry {
   product: Product;
   quantity: number;
+  /** Manual per-line discount in centavos. */
   discountCents: number;
 }
 
@@ -23,6 +25,8 @@ interface ShiftSummary {
 
 interface PosState {
   cart: CartEntry[];
+  /** Ticket-level discount allocated proportionally before taxes. */
+  globalDiscountCents: number;
   search: string;
   categoryId: string | null;
   paymentOpen: boolean;
@@ -35,6 +39,7 @@ interface PosState {
   addProduct: (product: Product) => void;
   setQuantity: (productId: string, quantity: number) => void;
   setLineDiscount: (productId: string, discountCents: number) => void;
+  setGlobalDiscount: (discountCents: number) => void;
   increment: (productId: string) => void;
   decrement: (productId: string) => void;
   remove: (productId: string) => void;
@@ -65,8 +70,44 @@ function clampQuantity(product: Product, quantity: number): number {
   return quantity;
 }
 
+function lineGrossCents(entry: CartEntry): number {
+  return divideRoundHalfUp(entry.product.priceCents * toQuantityMilli(entry.quantity), 1_000);
+}
+
+function discountBaseCents(cart: readonly CartEntry[]): number {
+  return cart.reduce(
+    (total, entry) => total + Math.max(0, lineGrossCents(entry) - entry.discountCents),
+    0,
+  );
+}
+
+function clampGlobalDiscount(cart: readonly CartEntry[], discountCents: number): number {
+  const safeDiscount =
+    Number.isSafeInteger(discountCents) && discountCents > 0 ? discountCents : 0;
+  return Math.min(safeDiscount, discountBaseCents(cart));
+}
+
+/** Maps UI cart entries to the agnostic domain input. */
+export function cartEntriesToLines(cart: readonly CartEntry[]): CartLineInput[] {
+  return cart.map(({ product, quantity, discountCents }) => ({
+    productId: product.id,
+    productName: product.name,
+    quantity,
+    unitPriceCents: product.priceCents,
+    unitCostCents: product.costCents,
+    discountCents,
+    tax: {
+      ivaBasisPoints: product.taxIvaBasisPoints,
+      iepsBasisPoints: product.taxIepsBasisPoints,
+      iepsFixedCentsPerUnit: product.taxIepsFixedCentsPerUnit,
+      pricesIncludeTax: product.pricesIncludeTax,
+    },
+  }));
+}
+
 export const usePosStore = create<PosState>()((set, get) => ({
   cart: [],
+  globalDiscountCents: 0,
   search: '',
   categoryId: null,
   paymentOpen: false,
@@ -91,13 +132,17 @@ export const usePosStore = create<PosState>()((set, get) => ({
       return;
     }
 
-    set((state) => ({
-      cart: current
+    set((state) => {
+      const nextCart = current
         ? state.cart.map((entry) =>
             entry.product.id === product.id ? { ...entry, quantity: nextQuantity } : entry,
           )
-        : [...state.cart, { product, quantity: nextQuantity, discountCents: 0 }],
-    }));
+        : [...state.cart, { product, quantity: nextQuantity, discountCents: 0 }];
+      return {
+        cart: nextCart,
+        globalDiscountCents: clampGlobalDiscount(nextCart, state.globalDiscountCents),
+      };
+    });
   },
 
   setQuantity: (productId, quantity) => {
@@ -114,8 +159,8 @@ export const usePosStore = create<PosState>()((set, get) => ({
       entry.product.priceCents * toQuantityMilli(next),
       1_000,
     );
-    set((state) => ({
-      cart: state.cart.map((item) =>
+    set((state) => {
+      const nextCart = state.cart.map((item) =>
         item.product.id === productId
           ? {
               ...item,
@@ -123,8 +168,12 @@ export const usePosStore = create<PosState>()((set, get) => ({
               discountCents: Math.min(item.discountCents, lineGrossCents),
             }
           : item,
-      ),
-    }));
+      );
+      return {
+        cart: nextCart,
+        globalDiscountCents: clampGlobalDiscount(nextCart, state.globalDiscountCents),
+      };
+    });
   },
 
   setLineDiscount: (productId, discountCents) => {
@@ -134,15 +183,21 @@ export const usePosStore = create<PosState>()((set, get) => ({
     }
     const safeDiscount =
       Number.isSafeInteger(discountCents) && discountCents > 0 ? discountCents : 0;
-    const lineGrossCents = divideRoundHalfUp(
-      entry.product.priceCents * toQuantityMilli(entry.quantity),
-      1_000,
-    );
-    const clamped = Math.min(safeDiscount, lineGrossCents);
-    set((state) => ({
-      cart: state.cart.map((item) =>
+    const clamped = Math.min(safeDiscount, lineGrossCents(entry));
+    set((state) => {
+      const nextCart = state.cart.map((item) =>
         item.product.id === productId ? { ...item, discountCents: clamped } : item,
-      ),
+      );
+      return {
+        cart: nextCart,
+        globalDiscountCents: clampGlobalDiscount(nextCart, state.globalDiscountCents),
+      };
+    });
+  },
+
+  setGlobalDiscount: (discountCents) => {
+    set((state) => ({
+      globalDiscountCents: clampGlobalDiscount(state.cart, discountCents),
     }));
   },
 
@@ -163,9 +218,15 @@ export const usePosStore = create<PosState>()((set, get) => ({
   },
 
   remove: (productId) =>
-    set((state) => ({ cart: state.cart.filter((entry) => entry.product.id !== productId) })),
+    set((state) => {
+      const nextCart = state.cart.filter((entry) => entry.product.id !== productId);
+      return {
+        cart: nextCart,
+        globalDiscountCents: clampGlobalDiscount(nextCart, state.globalDiscountCents),
+      };
+    }),
 
-  clearCart: () => set({ cart: [] }),
+  clearCart: () => set({ cart: [], globalDiscountCents: 0 }),
   resetShiftSummary: () => set({ shiftSummary: { saleCount: 0, totalCents: 0 } }),
   hydrateShiftSummary: (summary) =>
     set({
@@ -185,6 +246,7 @@ export const usePosStore = create<PosState>()((set, get) => ({
   recordSale: (sale) =>
     set((state) => ({
       cart: [],
+      globalDiscountCents: 0,
       paymentOpen: false,
       receiptOpen: true,
       lastSale: sale,

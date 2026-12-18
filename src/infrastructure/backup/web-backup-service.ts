@@ -3,6 +3,11 @@ import type { BackupFile, BackupRestoreResult, BackupService } from '../../core/
 import type { SnapshotStats } from '../database/web/web-backup-validation';
 import { assertBackupPassphrase } from './backup-crypto';
 import {
+  backupSignatureFileNameFor,
+  createBackupSignatureV2,
+  verifyBackupSignature,
+} from './backup-signature';
+import {
   backupFileNameFor,
   restoreSqliteBackupContent,
   serializeEncryptedSqliteBackup,
@@ -33,7 +38,7 @@ export class WebBackupService implements BackupService {
   ) {}
 
   describe(): string {
-    return 'Respaldo cifrado de la base SQLite OPFS (AES-256-GCM con contraseña).';
+    return 'Respaldo cifrado de la base SQLite OPFS con recuperación y firma Ed25519.';
   }
 
   async create(passphrase: string): Promise<BackupFile> {
@@ -41,11 +46,22 @@ export class WebBackupService implements BackupService {
     try {
       const bytes = await this.database.exportDatabase();
       const exportedAt = this.now();
-      const content = await serializeEncryptedSqliteBackup(bytes, exportedAt, passphrase);
+      const { content, recoveryCode } = await serializeEncryptedSqliteBackup(
+        bytes,
+        exportedAt,
+        passphrase,
+      );
+      const fileName = backupFileNameFor(exportedAt);
       return {
-        fileName: backupFileNameFor(exportedAt),
+        fileName,
         mimeType: 'application/json',
         content,
+        recoveryCode,
+        signature: {
+          fileName: backupSignatureFileNameFor(fileName),
+          mimeType: 'application/json',
+          content: await createBackupSignatureV2(content, exportedAt),
+        },
       };
     } catch (caught) {
       if (caught instanceof AppError && caught.code === 'BACKUP_NOT_AVAILABLE') {
@@ -62,8 +78,18 @@ export class WebBackupService implements BackupService {
     fileName: string,
     content: string,
     passphrase?: string,
+    signatureContent?: string,
+    recoveryCode?: string,
   ): Promise<BackupRestoreResult> {
-    const resolved = await restoreSqliteBackupContent(fileName, content, passphrase);
+    if (signatureContent !== undefined) {
+      await verifyBackupSignature(content, signatureContent, passphrase);
+    }
+    const resolved = await restoreSqliteBackupContent(
+      fileName,
+      content,
+      passphrase,
+      recoveryCode,
+    );
 
     let stats: SnapshotStats;
     try {

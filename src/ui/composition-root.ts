@@ -3,19 +3,25 @@ import type { CheckoutRepositories, CheckoutUnitOfWork } from '../core/ports/rep
 import type { BackupService } from '../core/ports/backup';
 import { CreateBackup } from '../core/use-cases/backup/create-backup';
 import { RestoreBackup } from '../core/use-cases/backup/restore-backup';
+import { CancelSale } from '../core/use-cases/checkout/cancel-sale';
 import { CompleteSale } from '../core/use-cases/checkout/complete-sale';
+import { ListShiftSales } from '../core/use-cases/checkout/list-shift-sales';
+import { LookupSale } from '../core/use-cases/checkout/lookup-sale';
+import { ReturnSale } from '../core/use-cases/checkout/return-sale';
 import { CreateCustomer } from '../core/use-cases/customers/create-customer';
 import { DeactivateCustomer } from '../core/use-cases/customers/deactivate-customer';
 import {
   ListCustomerPayments,
   RegisterCustomerPayment,
 } from '../core/use-cases/customers/register-customer-payment';
+import { ReactivateCustomer } from '../core/use-cases/customers/reactivate-customer';
 import { UpdateCustomer } from '../core/use-cases/customers/update-customer';
 import { AdjustStock } from '../core/use-cases/inventory/adjust-stock';
 import { CreateProduct } from '../core/use-cases/inventory/create-product';
 import { DeactivateProduct } from '../core/use-cases/inventory/deactivate-product';
 import { ExportProducts } from '../core/use-cases/inventory/export-products';
 import { ImportProducts } from '../core/use-cases/inventory/import-products';
+import { ReactivateProduct } from '../core/use-cases/inventory/reactivate-product';
 import { UpdateProduct } from '../core/use-cases/inventory/update-product';
 import { GetSalesReport } from '../core/use-cases/reports/get-sales-report';
 import { AuthorizeSupervisor } from '../core/use-cases/security/authorize-supervisor';
@@ -25,9 +31,13 @@ import { GetShiftSummary } from '../core/use-cases/shifts/get-shift-summary';
 import { OpenShift } from '../core/use-cases/shifts/open-shift';
 import { RegisterCashMovement } from '../core/use-cases/shifts/register-cash-movement';
 import { AuthenticateUser } from '../core/use-cases/users/authenticate-user';
+import { AuthenticateUserWithPassword } from '../core/use-cases/users/authenticate-user-with-password';
+import { ChangeOwnPassword } from '../core/use-cases/users/change-own-password';
+import { ChangeOwnPin } from '../core/use-cases/users/change-own-pin';
 import { CreateFirstAdmin } from '../core/use-cases/users/create-first-admin';
 import { CreateUser } from '../core/use-cases/users/create-user';
 import { ListLoginUsers } from '../core/use-cases/users/list-login-users';
+import { ResetUserPassword } from '../core/use-cases/users/reset-user-password';
 import { ResetUserPin } from '../core/use-cases/users/reset-user-pin';
 import { UpdateUser } from '../core/use-cases/users/update-user';
 import {
@@ -112,6 +122,22 @@ function buildContainer(backend: ContainerBackend) {
       eventBus,
       authorizeSupervisor,
     }),
+    cancelSale: new CancelSale({
+      unitOfWork,
+      clock,
+      idGenerator,
+      eventBus,
+      authorizeSupervisor,
+    }),
+    listShiftSales: new ListShiftSales({ unitOfWork }),
+    lookupSale: new LookupSale({ unitOfWork }),
+    returnSale: new ReturnSale({
+      unitOfWork,
+      clock,
+      idGenerator,
+      eventBus,
+      authorizeSupervisor,
+    }),
     openShift: new OpenShift({ unitOfWork, clock, idGenerator }),
     registerCashMovement: new RegisterCashMovement({
       unitOfWork,
@@ -127,20 +153,31 @@ function buildContainer(backend: ContainerBackend) {
       clock,
       idGenerator,
     }),
+    authenticateUserWithPassword: new AuthenticateUserWithPassword({
+      unitOfWork,
+      pinHasher,
+      clock,
+      idGenerator,
+    }),
     listLoginUsers: new ListLoginUsers(repositories),
     createFirstAdmin: new CreateFirstAdmin({ unitOfWork, pinHasher, clock, idGenerator }),
     createUser: new CreateUser({ unitOfWork, pinHasher, clock, idGenerator }),
     updateUser: new UpdateUser({ unitOfWork, clock, idGenerator }),
     resetUserPin: new ResetUserPin({ unitOfWork, pinHasher, clock, idGenerator }),
+    resetUserPassword: new ResetUserPassword({ unitOfWork, pinHasher, clock, idGenerator }),
+    changeOwnPin: new ChangeOwnPin({ unitOfWork, pinHasher, clock, idGenerator }),
+    changeOwnPassword: new ChangeOwnPassword({ unitOfWork, pinHasher, clock, idGenerator }),
     createProduct: new CreateProduct({ unitOfWork, clock, idGenerator }),
     updateProduct: new UpdateProduct({ unitOfWork, clock, idGenerator }),
     deactivateProduct: new DeactivateProduct({ unitOfWork, clock, idGenerator }),
+    reactivateProduct: new ReactivateProduct({ unitOfWork, clock, idGenerator }),
     adjustStock: new AdjustStock({ unitOfWork, clock, idGenerator }),
     importProducts: new ImportProducts({ unitOfWork, clock, idGenerator }),
     exportProducts: new ExportProducts({ unitOfWork, clock }),
     createCustomer: new CreateCustomer({ unitOfWork, clock, idGenerator }),
     updateCustomer: new UpdateCustomer({ unitOfWork, clock, idGenerator }),
     deactivateCustomer: new DeactivateCustomer({ unitOfWork, clock, idGenerator }),
+    reactivateCustomer: new ReactivateCustomer({ unitOfWork, clock, idGenerator }),
     registerCustomerPayment: new RegisterCustomerPayment({
       unitOfWork,
       clock,
@@ -222,6 +259,7 @@ function memoryBackend(options: { demo: boolean; notice: string | null }): Conta
         customerPayments: [],
         shifts: [],
         sales: [],
+        saleReturns: [],
         inventoryMovements: [],
         cashMovements: [],
         auditLogs: [],
@@ -247,7 +285,11 @@ async function resolveBackend(forceMemory: boolean): Promise<ContainerBackend> {
 
   if (isTauriRuntime()) {
     const native = await openTauriDatabase();
-    const unitOfWork = new DrizzleCheckoutUnitOfWork(native.db, native.transactions);
+    const unitOfWork = new DrizzleCheckoutUnitOfWork(
+      native.db,
+      native.transactions,
+      new SystemClock(),
+    );
     return {
       persistence: 'tauri-sqlite',
       volatile: false,
@@ -269,7 +311,7 @@ async function resolveBackend(forceMemory: boolean): Promise<ContainerBackend> {
     });
   }
 
-  const unitOfWork = new DrizzleCheckoutUnitOfWork(web.db);
+  const unitOfWork = new DrizzleCheckoutUnitOfWork(web.db, undefined, new SystemClock());
   return {
     persistence: web.persistent ? 'web-opfs' : 'memory',
     volatile: !web.persistent,

@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createDemoState } from '../../../infrastructure/database/demo-seed';
 import { InMemoryBackupService } from '../../../infrastructure/backup/in-memory-backup-service';
+import { encryptBackupPayload } from '../../../infrastructure/backup/backup-crypto';
+import { createBackupSignature } from '../../../infrastructure/backup/backup-signature';
 import { InMemoryDatabase } from '../../../infrastructure/repositories/in-memory/in-memory-database';
 import { InMemoryEventBus } from '../../events/in-memory-event-bus';
 import { CompleteSale } from '../checkout/complete-sale';
@@ -139,24 +141,60 @@ describe('business settings and backups', () => {
       expect(file.fileName).toBe('cajati-pos-2026-12-15-12-00-00.json');
       expect(file.mimeType).toBe('application/json');
       expect(file.content).not.toContain(PASSPHRASE);
+      expect(file.content).not.toContain(file.recoveryCode);
+      expect(file.recoveryCode).toMatch(/^[A-Z2-9]{4}(-[A-Z2-9]{4}){7}$/);
       expect(file.content).not.toContain('Abarrotes La Esquina');
       expect(file.content).not.toContain('prod-refresco-cola-600');
       const parsed = JSON.parse(file.content) as {
         format: string;
         version: number;
-        encrypted: { cipher: string; kdf: string };
+        encrypted: {
+          cipher: string;
+          kdf: string;
+          iterations: number;
+          iv: string;
+          ciphertext: string;
+          passphraseWrap: { salt: string; iv: string; wrappedKey: string };
+          recoveryWrap: { salt: string; iv: string; wrappedKey: string };
+        };
       };
       expect(parsed.format).toBe('cajati-pos-backup');
-      expect(parsed.version).toBe(2);
+      expect(parsed.version).toBe(3);
       expect(parsed.encrypted).toMatchObject({
         cipher: 'AES-256-GCM',
         kdf: 'PBKDF2-HMAC-SHA256',
+        iterations: 600_000,
       });
+      expect(parsed.encrypted.passphraseWrap.wrappedKey).not.toBe(
+        parsed.encrypted.recoveryWrap.wrappedKey,
+      );
+      expect(parsed.encrypted.passphraseWrap.salt).not.toBe(parsed.encrypted.recoveryWrap.salt);
+      expect(file.signature.fileName).toBe('cajati-pos-2026-12-15-12-00-00.json.sig');
+      expect(file.signature.mimeType).toBe('application/json');
+      expect(file.signature.content).not.toContain(PASSPHRASE);
+      expect(file.signature.content).not.toContain(file.recoveryCode);
+      const signature = JSON.parse(file.signature.content) as {
+        version: number;
+        algorithm: string;
+        publicKey: string;
+        fingerprint: string;
+        kdf?: string;
+      };
+      expect(signature).toMatchObject({
+        format: 'cajati-pos-backup-signature',
+        version: 2,
+        algorithm: 'Ed25519',
+      });
+      expect(signature.publicKey).not.toHaveLength(0);
+      expect(signature.fingerprint).not.toHaveLength(0);
+      expect(signature.kdf).toBeUndefined();
 
       const audit = database.state.auditLogs.at(-1);
       expect(audit?.action).toBe('BACKUP_CREATE');
       expect(audit?.detailsJson).toContain('cajati-pos-2026-12-15-12-00-00.json');
+      expect(audit?.detailsJson).toContain('.json.sig');
       expect(audit?.detailsJson).not.toContain(PASSPHRASE);
+      expect(audit?.detailsJson).not.toContain(file.recoveryCode);
     });
 
     it('rechaza contraseñas ausentes o demasiado cortas al crear', async () => {
@@ -210,6 +248,89 @@ describe('business settings and backups', () => {
       const audit = database.state.auditLogs.at(-1);
       expect(audit?.action).toBe('BACKUP_RESTORE');
       expect(audit?.detailsJson).not.toContain(PASSPHRASE);
+    });
+
+    it('verifica la firma separada antes de restaurar y rechaza firma o respaldo alterados', async () => {
+      const file = await backupService.create(PASSPHRASE);
+      const before = structuredClone(database.state);
+
+      const restored = await restoreBackup.execute({
+        actorUserId: 'user-admin',
+        fileName: file.fileName,
+        content: file.content,
+        passphrase: PASSPHRASE,
+        signatureContent: file.signature.content,
+      });
+      expect(restored.summary).toContain('12 productos');
+      expect(database.state.auditLogs.at(-1)?.detailsJson).toContain('"signatureVerified":true');
+
+      const signature = JSON.parse(file.signature.content) as Record<string, unknown>;
+      const tamperedSignature = JSON.stringify({
+        ...signature,
+        signedAt: '2026-12-15T12:00:01.000Z',
+      });
+      const tamperedBackup = file.content.replace('"version": 3', '"version":  3');
+      const otherFile = await backupService.create('otra-clave-segura-2026');
+      const fingerprintTampered = JSON.stringify({
+        ...signature,
+        fingerprint: `${
+          (signature.fingerprint as string)[0] === 'A' ? 'B' : 'A'
+        }${(signature.fingerprint as string).slice(1)}`,
+      });
+
+      const cases: Array<{ content: string; signature: string; passphrase?: string; code: string }> =
+        [
+          {
+            content: file.content,
+            signature: tamperedSignature,
+            passphrase: PASSPHRASE,
+            code: 'INVALID_BACKUP_SIGNATURE',
+          },
+          {
+            content: file.content,
+            signature: fingerprintTampered,
+            passphrase: PASSPHRASE,
+            code: 'INVALID_BACKUP_SIGNATURE',
+          },
+          {
+            content: tamperedBackup,
+            signature: file.signature.content,
+            passphrase: PASSPHRASE,
+            code: 'INVALID_BACKUP_SIGNATURE',
+          },
+          {
+            content: file.content,
+            signature: otherFile.signature.content,
+            passphrase: PASSPHRASE,
+            code: 'INVALID_BACKUP_SIGNATURE',
+          },
+          {
+            content: file.content,
+            signature: file.signature.content,
+            passphrase: undefined,
+            code: 'BACKUP_PASSPHRASE_REQUIRED',
+          },
+          {
+            content: file.content,
+            signature: file.signature.content,
+            passphrase: 'clave-equivocada-2026',
+            code: 'INVALID_BACKUP_PASSPHRASE',
+          },
+        ];
+
+      for (const testCase of cases) {
+        await expect(
+          restoreBackup.execute({
+            actorUserId: 'user-admin',
+            fileName: file.fileName,
+            content: testCase.content,
+            signatureContent: testCase.signature,
+            ...(testCase.passphrase ? { passphrase: testCase.passphrase } : {}),
+          }),
+        ).rejects.toMatchObject({ code: testCase.code });
+      }
+      expect(database.state.products).toEqual(before.products);
+      expect(database.state.sales).toEqual(before.sales);
     });
 
     it('rechaza contraseña incorrecta, ausente o respaldo alterado sin cambiar el estado', async () => {
@@ -278,6 +399,121 @@ describe('business settings and backups', () => {
       expect(database.state.products.some((p) => p.id === 'prod-legacy-restaurado')).toBe(true);
       expect(database.state.settings.businessName).toBe('Abarrotes La Esquina');
       expect(database.state.products[0]?.updatedAt).toBeInstanceOf(Date);
+    });
+
+    it('restaura con el código de recuperación sin contraseña y rechaza códigos inválidos', async () => {
+      await checkout.execute({
+        idempotencyKey: 'backup-recovery-0001',
+        shiftId: 'shift-ana-001',
+        userId: 'user-ana',
+        lines: [{ productId: 'prod-refresco-cola-600', quantity: 1, discountCents: 0 }],
+        payments: [{ method: 'CASH', amountCents: 1_900 }],
+        cashTenderedCents: 2_000,
+      });
+      const file = await backupService.create(PASSPHRASE);
+      const backupSalesCount = database.state.sales.length;
+      database.state.sales = [];
+      database.state.settings.businessName = 'Nombre posterior';
+
+      const result = await restoreBackup.execute({
+        actorUserId: 'user-admin',
+        fileName: file.fileName,
+        content: file.content,
+        signatureContent: file.signature.content,
+        recoveryCode: `  ${file.recoveryCode.toLowerCase().replace(/-/g, '')}  `,
+      });
+
+      expect(result.summary).toContain('1 ventas');
+      expect(database.state.sales).toHaveLength(backupSalesCount);
+      expect(database.state.settings.businessName).toBe('Abarrotes La Esquina');
+      const audit = database.state.auditLogs.at(-1);
+      expect(audit?.action).toBe('BACKUP_RESTORE');
+      expect(audit?.detailsJson).toContain('"usedRecoveryCode":true');
+      expect(audit?.detailsJson).not.toContain(file.recoveryCode);
+      expect(audit?.detailsJson).not.toContain(file.recoveryCode.replace(/-/g, ''));
+
+      const snapshot = structuredClone(database.state);
+      await expect(
+        restoreBackup.execute({
+          actorUserId: 'user-admin',
+          fileName: file.fileName,
+          content: file.content,
+          recoveryCode: 'AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA',
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_BACKUP_RECOVERY_CODE' });
+      await expect(
+        restoreBackup.execute({
+          actorUserId: 'user-admin',
+          fileName: file.fileName,
+          content: file.content,
+          recoveryCode: 'no-es-codigo',
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_BACKUP_RECOVERY_CODE' });
+      expect(database.state.products).toEqual(snapshot.products);
+      expect(database.state.sales).toEqual(snapshot.sales);
+    });
+
+    it('sigue restaurando respaldos v2 con contraseña y firma HMAC v1', async () => {
+      const state = structuredClone(database.state);
+      state.products[0]!.name = 'Producto desde respaldo v2';
+      const exportedAt = FIXED_DATE.toISOString();
+      const plaintext = new TextEncoder().encode(JSON.stringify(state));
+      const encrypted = await encryptBackupPayload(plaintext, PASSPHRASE, {
+        format: 'cajati-pos-backup',
+        context: 'memory',
+        exportedAt,
+      });
+      const content = JSON.stringify({
+        format: 'cajati-pos-backup',
+        version: 2,
+        exportedAt,
+        encrypted,
+      });
+      const signatureContent = await createBackupSignature(content, PASSPHRASE, FIXED_DATE);
+
+      const result = await restoreBackup.execute({
+        actorUserId: 'user-admin',
+        fileName: 'respaldo-v2.json',
+        content,
+        passphrase: PASSPHRASE,
+        signatureContent,
+      });
+
+      expect(result.summary).toContain('12 productos');
+      expect(database.state.products[0]?.name).toBe('Producto desde respaldo v2');
+      expect(database.state.products[0]?.updatedAt).toBeInstanceOf(Date);
+    });
+
+    it('restaura respaldos v1 con ventas previas sin metadatos de cancelación', async () => {
+      await checkout.execute({
+        idempotencyKey: 'legacy-cancel-metadata-0001',
+        shiftId: 'shift-ana-001',
+        userId: 'user-ana',
+        lines: [{ productId: 'prod-refresco-cola-600', quantity: 1, discountCents: 0 }],
+        payments: [{ method: 'CASH', amountCents: 1_900 }],
+        cashTenderedCents: 2_000,
+      });
+      const legacyState = structuredClone(database.state);
+      const legacySale = legacyState.sales[0] as unknown as Record<string, unknown>;
+      delete legacySale.cancelledAt;
+      delete legacySale.cancelledByUserId;
+      delete legacySale.cancellationReason;
+      database.state.sales = [];
+
+      const result = await restoreBackup.execute({
+        actorUserId: 'user-admin',
+        fileName: 'respaldo-v1-ventas.json',
+        content: legacyEnvelope(legacyState),
+      });
+
+      expect(result.summary).toContain('1 ventas');
+      expect(database.state.sales[0]).toMatchObject({
+        status: 'COMPLETED',
+        cancelledAt: null,
+        cancelledByUserId: null,
+        cancellationReason: null,
+      });
+      expect(database.state.sales[0]?.createdAt).toBeInstanceOf(Date);
     });
 
     it('rechaza respaldos inválidos sin modificar el estado actual', async () => {

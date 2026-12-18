@@ -39,6 +39,7 @@ export class CreateBackup {
         entityId: null,
         detailsJson: JSON.stringify({
           fileName: file.fileName,
+          signatureFileName: file.signature.fileName,
           sizeBytes: file.content.length,
         }),
         createdAt: this.dependencies.clock.now(),

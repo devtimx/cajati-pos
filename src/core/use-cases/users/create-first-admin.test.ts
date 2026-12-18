@@ -77,6 +77,20 @@ describe('createFirstAdmin', () => {
     expect(authenticated.id).toBe(admin.id);
   });
 
+  it('acepta contraseña opcional en el alta inicial y la guarda hasheada', async () => {
+    const database = emptyInstallation();
+    const { createFirstAdmin } = setup(database);
+
+    const admin = await createFirstAdmin.execute({
+      name: 'Diego Admin',
+      pin: '2468',
+      password: 'AdminClave1',
+    });
+    expect(admin.passwordHash).not.toBeNull();
+    expect(admin.passwordHash).not.toContain('AdminClave1');
+    expect(database.state.auditLogs.at(-1)?.detailsJson ?? '').not.toContain('AdminClave1');
+  });
+
   it('rechaza el alta cuando la instalación ya tiene usuarios', async () => {
     const database = emptyInstallation();
     const { createFirstAdmin } = setup(database);

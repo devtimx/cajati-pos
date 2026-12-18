@@ -6,6 +6,9 @@
 - **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de cierre de riesgos: sesión de UI sanitizada (`SessionUser` sin `pinHash`) y refrescada tras restaurar respaldo; `CompleteSale` rechaza cliente inactivo en venta con porción a crédito (`CUSTOMER_INACTIVE`); respaldo SQLite verificado también en web OPFS; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de smoke real: verificado en navegador Chromium con SQLite Wasm y OPFS el alta de producto, entrada de inventario, apertura de turno, venta en efectivo y persistencia al recargar; la cabecera POS rehidrata contadores desde el turno persistido (`refreshActiveShift` + `GetShiftSummary`) al iniciar sesión, recargar y restaurar respaldo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de revisión autorizada: descuentos manuales por línea expuestos en la UI de cobro con autorización de supervisor/administrador por PIN (`PaymentModal` envía `discountCents` por línea y `authorizerUserId`/`authorizerPin`); respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1; smoke E2E web OPFS automatizado (`npm run test:e2e`); suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de validación: flujo completo de UI validado en la app Tauri de escritorio vía WebView2 CDP (configuración inicial, supervisor, producto/Kardex, turno, venta con descuento y PIN, respaldo cifrado v2, restauración, recarga y reinicio del proceso); guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de revisión autorizada: descuentos globales del ticket prorrateados por línea antes de impuestos (con atajos predefinidos 5 %, 10 %, 15 % y 20 %) bajo la misma autorización/auditoría por PIN que los descuentos manuales; cancelación total de ventas del turno abierto (`CancelSale`, `ListShiftSales`) con motivo, PIN de supervisor/administrador, devolución de stock por Kardex `RETURN`, reversión de deuda y reembolso de efectivo validado; firma separada `.sig` HMAC-SHA256 derivada de contraseña (no es firma de clave pública/privada) y diálogo nativo de guardado/lectura; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios, se agregan CA-13 y CA-14.
 - **Módulo:** `pos` (Punto de Venta y Cobro).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 1 (RF-01.1 a RF-01.6) y §4 Modelo de Datos.
 - **Implementación:** `src/core/use-cases/checkout/complete-sale.ts`, `src/core/domain/{cart,tax,money}.ts`, `src/ui/modules/pos/PosPage.tsx`.
@@ -35,13 +38,19 @@ emitir un ticket no fiscal. La operación debe ser atómica, idempotente y utili
 - Validación de turno abierto, usuario activo y límite de crédito.
 - Idempotencia por llave de venta y rollback transaccional.
 - Descuento de inventario vía Kardex `OUT_SALE` y alerta de stock bajo.
+- Descuentos manuales por línea y descuento global del ticket con atajos predefinidos (5 %, 10 %,
+  15 %, 20 %), ambos con PIN de supervisor/administrador (actualización 2026-12-17).
+- Cancelación total de una venta completada del turno abierto actual con motivo, PIN de
+  supervisor/administrador, devolución de stock (`RETURN`), reversión de deuda y reembolso de
+  efectivo validado (`CancelSale`/`ListShiftSales`, actualización 2026-12-17).
 - Ticket imprimible de 58/80 mm mediante el diálogo del sistema.
 
 ### Fuera de alcance de esta entrega
 
 - Tickets pausados / múltiples carritos (RF-01.3).
 - Impresión nativa ESC/POS, PDF o envío por WhatsApp (RF-01.6 se limita a `window.print()`).
-- Facturación CFDI 4.0, cancelaciones, devoluciones y descuentos manuales con PIN de supervisor.
+- Facturación CFDI 4.0 y devoluciones parciales por ítem (solo existe cancelación total de una
+  venta; ver §9 CA-14 y §13).
 - Apertura/cierre de turno y cortes X/Z (Módulo 3).
 - Sincronización remota y multi-sucursal (Fase 3+).
 
@@ -52,7 +61,7 @@ emitir un ticket no fiscal. La operación debe ser atómica, idempotente y utili
 | Actor | Permiso en esta spec |
 | --- | --- |
 | Cajero (`CASHIER`) | Crear ventas dentro de su turno abierto, cobrar en cualquier método, consultar catálogo. |
-| Supervisor / Administrador | Mismos permisos de venta; en esta entrega no hay overrides de PIN. |
+| Supervisor / Administrador | Mismos permisos de venta; autorizan descuentos manuales por línea con su PIN (actualización 2026-12-16). |
 | Sistema | Valida reglas, calcula impuestos, aplica inventario y emite eventos. |
 
 La autorización se evalúa en el caso de uso, no en la UI. Ocultar un botón nunca es un control
@@ -84,8 +93,9 @@ export interface CheckoutRequest {
   lines: Array<{
     productId: string;
     quantity: number;          // > 0, hasta 3 decimales efectivos, máx. 100 000
-    discountCents?: number;    // >= 0, no puede exceder el importe de la línea
+    discountCents?: number;    // manual por línea; >= 0, <= bruto de la línea; exige autorización
   }>;
+  globalDiscountCents?: number; // descuento global del ticket; >= 0, <= bruto - descuentos manuales
   payments: Array<{
     method: 'CASH' | 'CARD' | 'TRANSFER' | 'VOUCHER' | 'CREDIT';
     amountCents: number;       // entero > 0
@@ -93,6 +103,8 @@ export interface CheckoutRequest {
   }>;
   cashTenderedCents?: number;  // efectivo físico recibido; >= parte en efectivo
   notes?: string;              // máx. 500
+  authorizerUserId?: string;   // obligatorio si hay descuento manual o global
+  authorizerPin?: string;      // PIN 4–6 dígitos del autorizador; obligatorio con descuento
 }
 ```
 
@@ -119,11 +131,33 @@ const checkoutRequestSchema = z.object({
   userId: z.string().trim().min(1).max(64),
   customerId: z.string().trim().min(1).max(64).optional(),
   lines: z.array(checkoutLineSchema).min(1).max(200),
+  globalDiscountCents: z.number().int().min(0).max(100_000_000).default(0),
   payments: z.array(checkoutPaymentSchema).min(1).max(8),
   cashTenderedCents: z.number().int().min(0).optional(),
   notes: z.string().trim().max(500).optional(),
+  authorizerUserId: z.string().trim().min(1).max(64).optional(),
+  authorizerPin: z.string().trim().regex(/^\d{4,6}$/).optional(),
+});
+
+const cancelSaleSchema = z.object({
+  saleId: z.string().trim().min(1).max(64),
+  shiftId: z.string().trim().min(1).max(64),
+  userId: z.string().trim().min(1).max(64),
+  reason: z.string().trim().min(3).max(300),
+  authorizerUserId: z.string().trim().min(1).max(64),
+  authorizerPin: z.string().trim().regex(/^\d{4,6}$/),
+});
+
+const listShiftSalesSchema = z.object({
+  shiftId: z.string().trim().min(1).max(64),
+  userId: z.string().trim().min(1).max(64),
 });
 ```
+
+Si alguna línea tiene `discountCents > 0` o `globalDiscountCents > 0`, la solicitud debe incluir
+`authorizerUserId` y `authorizerPin`; `CompleteSale` autoriza al supervisor/administrador antes de
+abrir la transacción de venta y audita `SALE_DISCOUNT_AUTHORIZED` con
+`discountCents`, `manualDiscountCents` y `globalDiscountCents`.
 
 La validación de forma ocurre **antes** de abrir la transacción. Los errores de negocio usan
 `AppError` con un `code` estable; la UI muestra el mensaje y nunca el stack trace.
@@ -157,17 +191,24 @@ importes calculados. Cambios posteriores de precio no alteran tickets histórico
 ### 6.2 Orden de cálculo
 
 1. `gross = round(unitPrice × quantityMilli / 1000)` con redondeo half-up entero.
-2. `taxable = gross − discount`.
-3. Si el precio incluye impuestos:
+2. Descuento manual por línea: `base = gross − manualDiscountCents` (no puede ser negativo).
+3. Descuento global del ticket: se reparte `globalDiscountCents` entre las líneas en proporción a
+   `base` usando aritmética entera (BigInt), cociente y reparto de centavos restantes por mayor
+   residuo con desempate por orden de línea; la suma de cuotas es exactamente el descuento global
+   y `globalDiscountCents <= Σ base`. Luego
+   `taxable = base − globalDiscountCentsDeLínea = gross − manualDiscountCents − globalDiscountCentsDeLínea`.
+4. Si el precio incluye impuestos:
    - IEPS porcentual: `ieps = round(taxable × iepsBp / (10000 + iepsBp))`.
    - IEPS cuota: `ieps = round(fixed × quantityMilli / 1000)`.
    - Base para IVA: `taxable − ieps`.
    - IVA: `iva = round((taxable − ieps) × ivaBp / (10000 + ivaBp))`.
    - `total = taxable`.
-4. Si el precio no incluye impuestos:
+5. Si el precio no incluye impuestos:
    - IEPS e IVA se suman sobre la base y `total = taxable + ieps + iva`.
-5. El descuento se aplica **antes** de impuestos.
-6. La suma de pagos debe ser **exactamente** `total`; el efectivo puede excederlo y genera cambio.
+6. Tanto el descuento manual como el global se aplican **antes** de impuestos.
+7. La suma de pagos debe ser **exactamente** `total`; el efectivo puede excederlo y genera cambio.
+   `CartTotals` separa `manualDiscountCents`, `globalDiscountCents`, `preGlobalAmountCents` y el
+   descuento efectivo `discountCents` por línea y del ticket.
 
 Invariante verificada en pruebas: `subtotal + IVA + IEPS = total` para cada venta, sin
 diferencias de centavos.
@@ -204,6 +245,24 @@ doble clic o reintento no genera un segundo ticket.
 - El carrito limita la cantidad al stock disponible (productos con `trackInventory`).
 - El cobro en efectivo sugiere importes redondeados y muestra el cambio en vivo.
 - El pago mixto exige efectivo mayor a cero y menor al total.
+- Cada línea del ticket permite capturar un descuento manual en pesos; la UI lo limita al importe
+  bruto de la línea y lo muestra en la línea y en el resumen.
+- El pie del ticket permite un descuento global con atajos predefinidos de 5 %, 10 %, 15 % y
+  20 % (`PREDEFINED_DISCOUNT_BASIS_POINTS = [500, 1000, 1500, 2000]`) o un importe manual; el
+  store lo limita al bruto menos descuentos manuales. El resumen desglosa descuento manual y
+  global.
+- Si el ticket tiene descuento manual o global, el cobro exige elegir un supervisor o
+  administrador activo (directorio de login, sin hashes) e ingresar su PIN de 4–6 dígitos; sin esa
+  autorización el cobro queda deshabilitado. Un PIN incorrecto se muestra como error seguro y no
+  completa la venta; `CompleteSale` revalida la autorización y audita
+  `SALE_DISCOUNT_AUTHORIZED`.
+- En **Turnos**, el botón **Ventas del turno** lista las ventas del turno propio (más reciente
+  primero) con estado, total y motivo de cancelación. Una venta `COMPLETED` del turno abierto se
+  puede cancelar totalmente indicando motivo (3–300 caracteres) y PIN de supervisor/administrador;
+  la cancelación devuelve stock de productos inventariables (Kardex `RETURN`), revierte la deuda
+  de la porción a crédito, valida que el efectivo disponible cubra el reembolso de la porción
+  `CASH`, registra el movimiento informativo `SALE_CANCEL`, audita `SALE_CANCELLED` y publica
+  `sale.cancelled`. No existen devoluciones parciales por ítem.
 - El crédito exige cliente y valida `deuda + cargo ≤ límite`.
 - Al confirmar se muestra un ticket imprimible con desglose de IVA/IEPS y métodos de pago.
 - El layout es operable con teclado y táctil en escritorio, tablet y móvil.
@@ -334,6 +393,31 @@ Entonces Zod rechaza la solicitud antes de abrir la transacción
 Y no se escribe ningún dato
 ```
 
+### CA-13 — Descuento global predefinido o manual
+
+```gherkin
+Dado un ticket con dos líneas de $20.00 y $10.00 sin descuento manual y un supervisor activo
+Cuando se aplica un descuento global de 10 % ($3.00) con el PIN del supervisor
+Entonces el descuento se reparte por línea por mayor residuo antes de impuestos ($2.00 y $1.00)
+Y el total refleja exactamente el descuento global
+Y se audita SALE_DISCOUNT_AUTHORIZED con manualDiscountCents y globalDiscountCents
+Cuando falta el PIN o es incorrecto
+Entonces se rechaza con PERMISSION_DENIED o INVALID_PIN sin crear la venta
+```
+
+### CA-14 — Cancelación total de venta del turno
+
+```gherkin
+Dada una venta COMPLETED del turno abierto propio con líneas inventariables y/o pago a crédito
+Cuando el cajero la cancela con motivo y PIN de supervisor/administrador
+Entonces la venta queda CANCELLED con cancelledAt, cancelledByUserId y cancellationReason
+Y el stock se devuelve con movimientos RETURN y la deuda de crédito se reduce
+Y si hay porción en efectivo se valida que el efectivo disponible alcance y se agrega SALE_CANCEL
+Y se audita SALE_CANCELLED y se publica sale.cancelled
+Cuando la venta es de otro turno, ya fue cancelada o no existe
+Entonces se rechaza con SALE_NOT_CANCELLABLE o SALE_NOT_FOUND sin modificar datos
+```
+
 ---
 
 ## 10. Errores de aplicación
@@ -356,6 +440,9 @@ Y no se escribe ningún dato
 | `CUSTOMER_INACTIVE` | Cliente dado de baja en venta con porción a crédito o abono | Rechazo |
 | `CREDIT_LIMIT_EXCEEDED` | Deuda + cargo > límite | Rechazo |
 | `TAX_CONFIGURATION_INVALID` | Configuración fiscal inconsistente | Rechazo |
+| `SALE_NOT_FOUND` | Venta inexistente al cancelar | Rechazo |
+| `SALE_NOT_CANCELLABLE` | Venta de otro turno, ya cancelada o no `COMPLETED` | Rechazo |
+| `INSUFFICIENT_CASH` | Efectivo del turno insuficiente para reembolsar la porción `CASH` cancelada | Rechazo |
 
 Los códigos son estables y transportables; en una futura API se mapean a RFC 9457.
 
@@ -384,6 +471,10 @@ Los códigos son estables y transportables; en una futura API se mapean a RFC 94
 | Venta, idempotencia, stock, turno, crédito, rollback, validación | `src/core/use-cases/checkout/complete-sale.test.ts` |
 | Carrito, descuentos, granel, cuadratura | `src/core/domain/cart.test.ts` |
 | IVA 16/0/exento, IEPS tasa/cuota, precios sin impuestos | `src/core/domain/tax.test.ts` |
+| Descuento manual/global, clamp en carrito y reparto exacto | `src/ui/store/pos-store.test.ts`, `src/core/domain/cart.test.ts` |
+| Cancelación total, devolución de stock/deuda/efectivo, permisos y listado del turno | `src/core/use-cases/checkout/cancel-sale.test.ts` |
+| Smoke E2E web OPFS (descuentos con PIN, venta global 10 %, cancelación, respaldo cifrado con `.sig`, restauración y persistencia) | `scripts/e2e-smoke.mjs` (`npm run test:e2e`) |
+| Smoke Tauri escritorio (flujo POS, cancelación y persistencia tras reinicio) | `scripts/tauri-smoke.mjs` |
 
 Comando: `npm test`. La suite debe permanecer en verde; no se permite omitir o debilitar
 pruebas para integrar cambios.
@@ -404,9 +495,16 @@ pruebas para integrar cambios.
    `CreateFirstAdmin` si no hay usuarios. Verificado 2026-12-16: `cargo test --lib` (14 pruebas),
    `npm run tauri build -- --debug --no-bundle` y arranque del ejecutable con base nueva en WAL,
    `PRAGMA integrity_check = ok` y migración 1 aplicada; el plugin SQL se eliminó y el pool Rust
-   ejecuta migraciones, consultas, transacciones y respaldo. Quedan pendientes: validar el flujo
-   completo de UI en escritorio/móvil y envolver en la unidad de trabajo las escrituras que hoy
-   ocurren fuera de ella.
+   ejecuta migraciones, consultas, transacciones y respaldo. Validado 2026-12-17 en la app Tauri
+   de escritorio vía WebView2 CDP: configuración inicial, alta de supervisor, producto/Kardex,
+   turno, venta con descuento manual y PIN (incluido rechazo de PIN incorrecto), respaldo cifrado
+   v2, rechazos de restauración, restauración, recarga y reinicio del proceso con datos
+   persistidos; smoke E2E web OPFS automatizado en `npm run test:e2e` y smoke Tauri de escritorio
+   (`scripts/tauri-smoke.mjs`, también en CI). El guardado/lectura nativo SAF de Android (respaldo
+   cifrado, `.sig` y CSV, cancelación de diálogos, restauración con firma y rechazo de contraseña
+   incorrecta) se validó el 2026-12-17 en emulador API 37 con la APK debug; es validación manual no
+   automatizada en CI. Queda pendiente generar APK/AAB Android de release y envolver en la unidad de
+   trabajo las escrituras que hoy ocurren fuera de ella.
 2. **Unit snapshot en ticket:** `SaleLine` aún no persiste la unidad; la UI consulta el
    catálogo para mostrar `kg`/`L`. Persistirla es un cambio de esquema pendiente.
 3. **Sin impresión ESC/POS nativa:** solo `window.print()`.
@@ -414,4 +512,11 @@ pruebas para integrar cambios.
    administrador están implementados en `specs/005-users-pin-roles.md`; en una instalación sin
    usuarios la UI exige crear el primer administrador antes de iniciar sesión. La UI almacena solo
    `SessionUser` (`id`, `name`, `role`, `active`) sin `pinHash` ni estado de bloqueo.
-5. **Descuentos:** el dominio los soporta, pero la UI de esta entrega envía `0`.
+5. **Descuentos y cancelación (actualizado 2026-12-17).** Descuentos manuales por línea y globales
+   del ticket (atajos 5/10/15/20 % o importe) con PIN de supervisor/administrador; el reparto
+   global es exacto por mayor residuo antes de impuestos y la UI limita ambos al bruto disponible.
+   La cancelación total (`CancelSale`) solo aplica a ventas `COMPLETED` del turno abierto actual;
+   no existen devoluciones parciales de ítems, cancelación de ventas de turnos cerrados/ajenos ni
+   edición de ventas canceladas. El efectivo de la cancelación se valida contra el esperado
+   actual; las ventas canceladas dejan de sumar en `cashSalesOf`, por lo que `SALE_CANCEL` es
+   informativo y no se resta dos veces.

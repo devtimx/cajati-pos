@@ -30,6 +30,8 @@ export class RestoreBackup {
       input.fileName,
       input.content,
       input.passphrase,
+      input.signatureContent,
+      input.recoveryCode,
     );
 
     await this.dependencies.unitOfWork.run(async (repositories) => {
@@ -45,6 +47,8 @@ export class RestoreBackup {
           fileName: input.fileName,
           restoredAt: result.restoredAt.toISOString(),
           summary: result.summary,
+          signatureVerified: input.signatureContent !== undefined,
+          usedRecoveryCode: Boolean(input.recoveryCode),
         }),
         createdAt: this.dependencies.clock.now(),
       });

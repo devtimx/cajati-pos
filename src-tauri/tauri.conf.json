@@ -30,6 +30,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "DevTiMx",
+    "copyright": "Copyright © 2026 DevTiMx",
+    "category": "Business",
+    "shortDescription": "Punto de venta local-first para comercios en México.",
+    "longDescription": "CajaTi POS es un punto de venta local-first para comercio minorista en México: cobro con IVA/IEPS, control de caja y turnos, inventario con Kardex, clientes con crédito, reportes y respaldo cifrado.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

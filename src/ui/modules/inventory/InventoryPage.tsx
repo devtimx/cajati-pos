@@ -11,6 +11,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   Upload,
@@ -25,7 +26,7 @@ import { isAppError } from '../../../core/domain/errors';
 import { formatCents } from '../../../core/domain/money';
 import { appContainer } from '../../composition-root';
 import { ModalShell } from '../../components/ModalShell';
-import { downloadTextFile } from '../../lib/download';
+import { saveTextFile } from '../../lib/download';
 import { formatDateTime, formatQuantity, unitLabel } from '../../lib/format';
 import { centsToInput, parseMoneyInput } from '../../lib/money-input';
 import type { SessionUser } from '../../store/session-store';
@@ -145,6 +146,9 @@ export function InventoryPage({ user }: InventoryPageProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -274,6 +278,18 @@ export function InventoryPage({ user }: InventoryPageProps) {
     }
   };
 
+  const reactivate = async (product: Product) => {
+    if (!window.confirm(`¿Reactivar "${product.name}"? Volverá a aparecer en Caja.`)) {
+      return;
+    }
+    try {
+      await appContainer.reactivateProduct.execute({ actorUserId: user.id, productId: product.id });
+      await reload();
+    } catch (caught) {
+      window.alert(errorMessage(caught, 'No se pudo reactivar el producto.'));
+    }
+  };
+
   const openAdjust = (product: Product) => {
     setAdjustTarget(product);
     setAdjustType('IN_PURCHASE');
@@ -336,11 +352,24 @@ export function InventoryPage({ user }: InventoryPageProps) {
   };
 
   const exportCsv = async () => {
+    if (exporting) {
+      return;
+    }
+    setExporting(true);
+    setExportNotice(null);
+    setExportError(null);
     try {
       const result = await appContainer.exportProducts.execute({ actorUserId: user.id });
-      downloadTextFile(result.fileName, result.content, 'text/csv');
+      const saved = await saveTextFile(result.fileName, result.content, 'text/csv');
+      if (saved.status === 'cancelled') {
+        setExportError('Guardado cancelado. El archivo CSV no se escribió.');
+        return;
+      }
+      setExportNotice(`Catálogo exportado: ${result.fileName}`);
     } catch (caught) {
-      window.alert(errorMessage(caught, 'No se pudo exportar el catálogo.'));
+      setExportError(errorMessage(caught, 'No se pudo exportar el catálogo.'));
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -425,9 +454,14 @@ export function InventoryPage({ user }: InventoryPageProps) {
               <button
                 type="button"
                 onClick={() => void exportCsv()}
-                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-line bg-panel px-3 text-xs font-semibold text-ink transition-colors hover:bg-panel-soft"
+                disabled={exporting}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-line bg-panel px-3 text-xs font-semibold text-ink transition-colors hover:bg-panel-soft disabled:opacity-50"
               >
-                <Download size={14} aria-hidden="true" />
+                {exporting ? (
+                  <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download size={14} aria-hidden="true" />
+                )}
                 Exportar
               </button>
               <button
@@ -447,6 +481,22 @@ export function InventoryPage({ user }: InventoryPageProps) {
         <div className="rounded-2xl border border-danger/30 bg-danger/5 px-4 py-3 text-xs text-danger">
           {loadError}
         </div>
+      )}
+      {exportError && (
+        <p
+          role="alert"
+          className="rounded-2xl border border-danger/30 bg-danger/5 px-4 py-2.5 text-xs text-danger"
+        >
+          {exportError}
+        </p>
+      )}
+      {exportNotice && (
+        <p
+          role="status"
+          className="rounded-2xl border border-accent/30 bg-accent/5 px-4 py-2.5 text-xs text-accent"
+        >
+          {exportNotice}
+        </p>
       )}
 
       <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[28px] border border-line bg-panel shadow-[var(--shadow-panel)]">
@@ -551,6 +601,16 @@ export function InventoryPage({ user }: InventoryPageProps) {
                                 <Trash2 size={15} aria-hidden="true" />
                               </button>
                             </>
+                          )}
+                          {canManage && !product.active && (
+                            <button
+                              type="button"
+                              onClick={() => void reactivate(product)}
+                              title="Reactivar"
+                              className="rounded-lg p-1.5 text-muted hover:bg-accent/10 hover:text-accent"
+                            >
+                              <RotateCcw size={15} aria-hidden="true" />
+                            </button>
                           )}
                         </div>
                       </td>

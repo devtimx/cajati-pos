@@ -7,6 +7,7 @@ import { CreateProduct } from './create-product';
 import { DeactivateProduct } from './deactivate-product';
 import { ExportProducts } from './export-products';
 import { ImportProducts } from './import-products';
+import { ReactivateProduct } from './reactivate-product';
 import { UpdateProduct } from './update-product';
 
 const FIXED_DATE = new Date('2026-12-15T12:00:00.000Z');
@@ -44,6 +45,7 @@ describe('inventory module (Kardex, CSV)', () => {
   let createProduct: CreateProduct;
   let updateProduct: UpdateProduct;
   let deactivateProduct: DeactivateProduct;
+  let reactivateProduct: ReactivateProduct;
   let adjustStock: AdjustStock;
   let importProducts: ImportProducts;
   let exportProducts: ExportProducts;
@@ -55,6 +57,7 @@ describe('inventory module (Kardex, CSV)', () => {
     createProduct = new CreateProduct({ unitOfWork: database, clock, idGenerator });
     updateProduct = new UpdateProduct({ unitOfWork: database, clock, idGenerator });
     deactivateProduct = new DeactivateProduct({ unitOfWork: database, clock, idGenerator });
+    reactivateProduct = new ReactivateProduct({ unitOfWork: database, clock, idGenerator });
     adjustStock = new AdjustStock({ unitOfWork: database, clock, idGenerator });
     importProducts = new ImportProducts({ unitOfWork: database, clock, idGenerator });
     exportProducts = new ExportProducts({ unitOfWork: database, clock });
@@ -156,6 +159,33 @@ describe('inventory module (Kardex, CSV)', () => {
           quantity: 1,
         }),
       ).rejects.toMatchObject({ code: 'PRODUCT_INACTIVE' });
+    });
+
+    it('solo un administrador puede reactivar un producto y vuelve al catálogo activo', async () => {
+      await deactivateProduct.execute({
+        actorUserId: 'user-admin',
+        productId: 'prod-atun-140g',
+      });
+
+      await expect(
+        reactivateProduct.execute({ actorUserId: 'user-ana', productId: 'prod-atun-140g' }),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(
+        reactivateProduct.execute({ actorUserId: 'user-admin', productId: 'prod-inexistente' }),
+      ).rejects.toMatchObject({ code: 'PRODUCT_NOT_FOUND' });
+
+      const reactivated = await reactivateProduct.execute({
+        actorUserId: 'user-admin',
+        productId: 'prod-atun-140g',
+      });
+      expect(reactivated.active).toBe(true);
+      expect(reactivated.syncStatus).toBe('PENDING');
+      expect(
+        (await database.repositories.products.search()).some(
+          (product) => product.id === 'prod-atun-140g',
+        ),
+      ).toBe(true);
+      expect(database.state.auditLogs.at(-1)?.action).toBe('PRODUCT_REACTIVATE');
     });
   });
 

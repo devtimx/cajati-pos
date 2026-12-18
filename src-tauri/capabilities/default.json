@@ -1,7 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permisos mínimos de la ventana principal: core (los comandos SQL propios van por IPC de la app).",
+  "description": "Permisos mínimos de la ventana principal: core, diálogo nativo y lectura/escritura solo de archivos elegidos por el usuario (el diálogo los agrega al scope de fs).",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "dialog:allow-save",
+    "dialog:allow-open",
+    "fs:allow-write-text-file",
+    "fs:allow-read-text-file"
+  ]
 }

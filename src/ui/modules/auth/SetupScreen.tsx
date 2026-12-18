@@ -8,6 +8,8 @@ interface SetupScreenProps {
   onComplete: (user: SessionUser) => void;
 }
 
+const PASSWORD_HINT = 'Mínimo 8 caracteres, con al menos una letra y un número.';
+
 function errorMessage(caught: unknown): string {
   if (isAppError(caught)) {
     return caught.message;
@@ -18,6 +20,15 @@ function errorMessage(caught: unknown): string {
   return 'No se pudo crear el administrador inicial.';
 }
 
+function isValidPassword(value: string): boolean {
+  return (
+    value.length >= 8 &&
+    value.length <= 128 &&
+    /[A-Za-z]/.test(value) &&
+    /\d/.test(value)
+  );
+}
+
 /**
  * First-run screen: an installation without users has no actor to authorize
  * `CreateUser`, so this is the only path that creates the initial ADMIN.
@@ -26,10 +37,20 @@ export function SetupScreen({ onComplete }: SetupScreenProps) {
   const [name, setName] = useState('');
   const [pin, setPin] = useState('');
   const [confirmation, setConfirmation] = useState('');
+  const [password, setPassword] = useState('');
+  const [passwordConfirmation, setPasswordConfirmation] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const mismatch = confirmation.length > 0 && confirmation !== pin;
+  const passwordRequested = password.length > 0 || passwordConfirmation.length > 0;
+  const passwordError = passwordRequested
+    ? !isValidPassword(password)
+      ? PASSWORD_HINT
+      : password !== passwordConfirmation
+        ? 'Las contraseñas no coinciden.'
+        : null
+    : null;
 
   const submit = async () => {
     if (submitting) {
@@ -39,11 +60,19 @@ export function SetupScreen({ onComplete }: SetupScreenProps) {
       setError('Los PIN no coinciden.');
       return;
     }
+    if (passwordError) {
+      setError(passwordError);
+      return;
+    }
 
     setSubmitting(true);
     setError(null);
     try {
-      const admin = await appContainer.createFirstAdmin.execute({ name, pin });
+      const admin = await appContainer.createFirstAdmin.execute({
+        name,
+        pin,
+        ...(passwordRequested ? { password } : {}),
+      });
       onComplete(toSessionUser(admin));
     } catch (caught) {
       setError(errorMessage(caught));
@@ -51,6 +80,13 @@ export function SetupScreen({ onComplete }: SetupScreenProps) {
       setSubmitting(false);
     }
   };
+
+  const submitDisabled =
+    submitting ||
+    name.trim().length === 0 ||
+    pin.length < 4 ||
+    pin !== confirmation ||
+    passwordError !== null;
 
   return (
     <div className="flex min-h-dvh items-center justify-center bg-canvas p-4">
@@ -80,7 +116,7 @@ export function SetupScreen({ onComplete }: SetupScreenProps) {
           <div className="space-y-3 text-[11px] text-muted">
             <p className="flex items-center gap-2">
               <ShieldCheck size={15} className="text-accent" aria-hidden="true" />
-              El PIN se guarda con PBKDF2-SHA256; nunca en texto plano.
+              El PIN y la contraseña se guardan con PBKDF2-SHA256; nunca en texto plano.
             </p>
             <p className="flex items-center gap-2">
               <Store size={15} className="text-accent" aria-hidden="true" />
@@ -168,6 +204,60 @@ export function SetupScreen({ onComplete }: SetupScreenProps) {
               />
             </div>
 
+            <div className="rounded-2xl border border-line bg-panel-soft/40 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                Contraseña (opcional)
+              </p>
+              <p className="mt-1 text-[10px] leading-4 text-subtle">
+                Te permite iniciar sesión sin PIN, por ejemplo en equipos compartidos. {PASSWORD_HINT}
+              </p>
+              <div className="mt-3 space-y-3">
+                <div>
+                  <label
+                    htmlFor="setup-password"
+                    className="block text-[10px] font-bold uppercase tracking-[0.12em] text-muted"
+                  >
+                    Contraseña
+                  </label>
+                  <input
+                    id="setup-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={password}
+                    maxLength={128}
+                    onChange={(event) => {
+                      setPassword(event.target.value);
+                      setError(null);
+                    }}
+                    className="mt-1 h-11 w-full rounded-xl border border-line bg-canvas px-3.5 text-sm font-semibold text-ink outline-none transition-colors focus:border-accent/70"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="setup-password-confirm"
+                    className="block text-[10px] font-bold uppercase tracking-[0.12em] text-muted"
+                  >
+                    Confirmar contraseña
+                  </label>
+                  <input
+                    id="setup-password-confirm"
+                    type="password"
+                    autoComplete="new-password"
+                    value={passwordConfirmation}
+                    maxLength={128}
+                    onChange={(event) => {
+                      setPasswordConfirmation(event.target.value);
+                      setError(null);
+                    }}
+                    className="mt-1 h-11 w-full rounded-xl border border-line bg-canvas px-3.5 text-sm font-semibold text-ink outline-none transition-colors focus:border-accent/70"
+                  />
+                </div>
+              </div>
+              {passwordError && (
+                <p className="mt-2 text-[10px] font-medium text-warning">{passwordError}</p>
+              )}
+            </div>
+
             {(error || mismatch) && (
               <p
                 role="alert"
@@ -179,9 +269,7 @@ export function SetupScreen({ onComplete }: SetupScreenProps) {
 
             <button
               type="submit"
-              disabled={
-                submitting || name.trim().length === 0 || pin.length < 4 || pin !== confirmation
-              }
+              disabled={submitDisabled}
               className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-accent px-4 text-sm font-bold text-canvas transition-colors hover:bg-[#34d36f] disabled:cursor-not-allowed disabled:bg-panel-soft disabled:text-subtle"
             >
               {submitting ? (

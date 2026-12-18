@@ -130,7 +130,15 @@ export const cashMovements = sqliteTable(
       .notNull()
       .references(() => users.id),
     type: text('type', {
-      enum: ['OPENING', 'SALE', 'SALE_CANCEL', 'WITHDRAWAL', 'DEPOSIT', 'EXPENSE'],
+      enum: [
+        'OPENING',
+        'SALE',
+        'SALE_CANCEL',
+        'SALE_REFUND',
+        'WITHDRAWAL',
+        'DEPOSIT',
+        'EXPENSE',
+      ],
     }).notNull(),
     amountCents: integer('amount_cents').notNull(),
     referenceType: text('reference_type'),
@@ -169,6 +177,7 @@ export const sales = sqliteTable(
     cancelledAt: integer('cancelled_at', { mode: 'timestamp_ms' }),
     cancelledByUserId: text('cancelled_by_user_id').references(() => users.id),
     cancellationReason: text('cancellation_reason'),
+    cancelledInShiftId: text('cancelled_in_shift_id').references(() => cashShifts.id),
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
     syncStatus: text('sync_status', { enum: ['LOCAL', 'PENDING', 'SYNCED'] })
       .notNull()
@@ -193,6 +202,9 @@ export const saleItems = sqliteTable(
       .notNull()
       .references(() => products.id),
     productNameSnapshot: text('product_name_snapshot').notNull(),
+    unit: text('unit', { enum: ['PIECE', 'KG', 'LITER', 'PACKAGE'] })
+      .notNull()
+      .default('PIECE'),
     quantity: real('quantity').notNull(),
     unitPriceCents: integer('unit_price_cents').notNull(),
     unitCostCents: integer('unit_cost_cents').notNull(),
@@ -222,6 +234,85 @@ export const salePayments = sqliteTable(
     reference: text('reference'),
   },
   (table) => [index('sale_payments_sale_idx').on(table.saleId)],
+);
+
+export const saleReturn = sqliteTable(
+  'sale_returns',
+  {
+    id: text('id').primaryKey(),
+    saleId: text('sale_id')
+      .notNull()
+      .references(() => sales.id),
+    shiftId: text('shift_id')
+      .notNull()
+      .references(() => cashShifts.id),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id),
+    reason: text('reason').notNull(),
+    subtotalCents: integer('subtotal_cents').notNull(),
+    taxIvaCents: integer('tax_iva_cents').notNull(),
+    taxIepsCents: integer('tax_ieps_cents').notNull(),
+    discountCents: integer('discount_cents').notNull().default(0),
+    totalCents: integer('total_cents').notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+    syncStatus: text('sync_status', { enum: ['LOCAL', 'PENDING', 'SYNCED'] })
+      .notNull()
+      .default('PENDING'),
+  },
+  (table) => [
+    index('sale_returns_sale_idx').on(table.saleId),
+    index('sale_returns_shift_idx').on(table.shiftId),
+    index('sale_returns_created_idx').on(table.createdAt),
+  ],
+);
+
+export const saleReturnItems = sqliteTable(
+  'sale_return_items',
+  {
+    id: text('id').primaryKey(),
+    returnId: text('return_id')
+      .notNull()
+      .references(() => saleReturn.id, { onDelete: 'cascade' }),
+    saleLineId: text('sale_line_id')
+      .notNull()
+      .references(() => saleItems.id),
+    productId: text('product_id')
+      .notNull()
+      .references(() => products.id),
+    productNameSnapshot: text('product_name_snapshot').notNull(),
+    unit: text('unit', { enum: ['PIECE', 'KG', 'LITER', 'PACKAGE'] })
+      .notNull()
+      .default('PIECE'),
+    quantity: real('quantity').notNull(),
+    unitPriceCents: integer('unit_price_cents').notNull(),
+    unitCostCents: integer('unit_cost_cents').notNull(),
+    discountCents: integer('discount_cents').notNull().default(0),
+    subtotalCents: integer('subtotal_cents').notNull(),
+    taxIvaCents: integer('tax_iva_cents').notNull(),
+    taxIepsCents: integer('tax_ieps_cents').notNull(),
+    totalCents: integer('total_cents').notNull(),
+  },
+  (table) => [
+    index('sale_return_items_return_idx').on(table.returnId),
+    index('sale_return_items_sale_line_idx').on(table.saleLineId),
+  ],
+);
+
+export const saleReturnPayments = sqliteTable(
+  'sale_return_payments',
+  {
+    id: text('id').primaryKey(),
+    returnId: text('return_id')
+      .notNull()
+      .references(() => saleReturn.id, { onDelete: 'cascade' }),
+    method: text('method', {
+      enum: ['CASH', 'CARD', 'TRANSFER', 'VOUCHER', 'CREDIT'],
+    }).notNull(),
+    amountCents: integer('amount_cents').notNull(),
+    reference: text('reference'),
+  },
+  (table) => [index('sale_return_payments_return_idx').on(table.returnId)],
 );
 
 export const inventoryMovements = sqliteTable(

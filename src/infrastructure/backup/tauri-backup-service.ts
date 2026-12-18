@@ -2,6 +2,11 @@ import { AppError } from '../../core/domain/errors';
 import type { BackupFile, BackupRestoreResult, BackupService } from '../../core/ports/backup';
 import { assertBackupPassphrase } from './backup-crypto';
 import {
+  backupSignatureFileNameFor,
+  createBackupSignatureV2,
+  verifyBackupSignature,
+} from './backup-signature';
+import {
   parseSqliteBackupContent,
   restoreSqliteBackupContent,
   serializeEncryptedSqliteBackup,
@@ -42,6 +47,7 @@ function safeCryptoError(caught: unknown): AppError | null {
   if (
     caught.code === 'INVALID_BACKUP' ||
     caught.code === 'INVALID_BACKUP_PASSPHRASE' ||
+    caught.code === 'INVALID_BACKUP_RECOVERY_CODE' ||
     caught.code === 'BACKUP_PASSPHRASE_REQUIRED' ||
     caught.code === 'BACKUP_NOT_AVAILABLE'
   ) {
@@ -62,7 +68,7 @@ export class TauriBackupService implements BackupService {
   constructor(private readonly invoke: BackupInvoker = lazyInvoke) {}
 
   describe(): string {
-    return 'Respaldo cifrado nativo de cajati.sqlite (AES-256-GCM con contraseña).';
+    return 'Respaldo cifrado nativo de cajati.sqlite con recuperación y firma Ed25519.';
   }
 
   async create(passphrase: string): Promise<BackupFile> {
@@ -88,11 +94,21 @@ export class TauriBackupService implements BackupService {
         parsed.exportedAt && !Number.isNaN(parsed.exportedAt.getTime())
           ? parsed.exportedAt
           : new Date(native.exportedAt);
-      const content = await serializeEncryptedSqliteBackup(parsed.bytes, exportedAt, passphrase);
+      const { content, recoveryCode } = await serializeEncryptedSqliteBackup(
+        parsed.bytes,
+        exportedAt,
+        passphrase,
+      );
       return {
         fileName: native.fileName,
         mimeType: 'application/json',
         content,
+        recoveryCode,
+        signature: {
+          fileName: backupSignatureFileNameFor(native.fileName),
+          mimeType: 'application/json',
+          content: await createBackupSignatureV2(content, exportedAt),
+        },
       };
     } catch (caught) {
       const safe = safeCryptoError(caught);
@@ -110,7 +126,12 @@ export class TauriBackupService implements BackupService {
     fileName: string,
     content: string,
     passphrase?: string,
+    signatureContent?: string,
+    recoveryCode?: string,
   ): Promise<BackupRestoreResult> {
+    if (signatureContent !== undefined) {
+      await verifyBackupSignature(content, signatureContent, passphrase);
+    }
     let nativeContent: string;
     try {
       const parsed = parseSqliteBackupContent(fileName, content);
@@ -119,7 +140,12 @@ export class TauriBackupService implements BackupService {
       if (parsed.version === 1) {
         nativeContent = content;
       } else {
-        const resolved = await restoreSqliteBackupContent(fileName, content, passphrase);
+        const resolved = await restoreSqliteBackupContent(
+          fileName,
+          content,
+          passphrase,
+          recoveryCode,
+        );
         nativeContent = JSON.stringify(
           serializeSqliteBackup(resolved.bytes, resolved.exportedAt ?? new Date()),
           null,

@@ -1,6 +1,7 @@
 import type { User } from '../../domain/entities';
 import { AppError } from '../../domain/errors';
 import { assertValidPinFormat } from '../../domain/pin';
+import { assertValidPasswordFormat } from '../../domain/password';
 import type { CheckoutUnitOfWork } from '../../ports/repositories';
 import type { PinHasher } from '../../ports/security';
 import type { Clock, IdGenerator } from '../../ports/system';
@@ -30,7 +31,14 @@ export class CreateFirstAdmin {
   async execute(rawRequest: CreateFirstAdminRequest): Promise<User> {
     const input = createFirstAdminSchema.parse(rawRequest);
     assertValidPinFormat(input.pin);
+    if (input.password !== undefined) {
+      assertValidPasswordFormat(input.password);
+    }
     const pinHash = await this.dependencies.pinHasher.hash(input.pin);
+    const passwordHash =
+      input.password !== undefined
+        ? await this.dependencies.pinHasher.hash(input.password)
+        : null;
 
     return this.dependencies.unitOfWork.run(async (repositories) => {
       const existing = await repositories.users.list();
@@ -48,6 +56,7 @@ export class CreateFirstAdmin {
         role: 'ADMIN',
         active: true,
         pinHash,
+        passwordHash,
         failedPinAttempts: 0,
         lockedUntil: null,
       };

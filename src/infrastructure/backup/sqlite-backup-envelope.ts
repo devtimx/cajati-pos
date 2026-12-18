@@ -4,16 +4,21 @@ import {
   base64ToBytes,
   bytesToBase64,
   decryptBackupPayload,
-  encryptBackupPayload,
+  decryptBackupPayloadV3,
+  encryptBackupPayloadV3,
   parseEncryptedBackupPayload,
+  parseEncryptedBackupPayloadV3,
   type BackupEncryptionContext,
   type EncryptedBackupPayload,
+  type EncryptedBackupPayloadV3,
 } from './backup-crypto';
 
 /** Cross-platform SQLite backup envelope shared with the native Tauri bridge. */
 export const SQLITE_BACKUP_FORMAT = 'cajati-pos-sqlite-backup';
-/** Current encrypted envelope. */
-export const SQLITE_BACKUP_VERSION = 2;
+/** Current encrypted envelope (DEK + password/recovery wraps). */
+export const SQLITE_BACKUP_VERSION = 3;
+/** Legacy passphrase-only envelope; still accepted on restore. */
+export const PASSWORD_SQLITE_BACKUP_VERSION = 2;
 /** Legacy unencrypted envelope; still accepted on restore. */
 export const LEGACY_SQLITE_BACKUP_VERSION = 1;
 /** Matches the Zod/worker cap used by the native restore command. */
@@ -29,12 +34,22 @@ export interface SqliteBackupLegacyEnvelope {
   database: string;
 }
 
-export interface SqliteBackupEncryptedEnvelope {
+export interface SqliteBackupEncryptedV2Envelope {
   format: typeof SQLITE_BACKUP_FORMAT;
-  version: typeof SQLITE_BACKUP_VERSION;
+  version: typeof PASSWORD_SQLITE_BACKUP_VERSION;
   exportedAt: string;
   encrypted: EncryptedBackupPayload;
 }
+
+export interface SqliteBackupEncryptedV3Envelope {
+  format: typeof SQLITE_BACKUP_FORMAT;
+  version: typeof SQLITE_BACKUP_VERSION;
+  exportedAt: string;
+  encrypted: EncryptedBackupPayloadV3;
+}
+
+/** @deprecated kept as alias for v3 encrypted envelope. */
+export type SqliteBackupEncryptedEnvelope = SqliteBackupEncryptedV3Envelope;
 
 export type ParsedSqliteBackup =
   | {
@@ -43,9 +58,14 @@ export type ParsedSqliteBackup =
       bytes: Uint8Array;
     }
   | {
-      version: typeof SQLITE_BACKUP_VERSION;
+      version: typeof PASSWORD_SQLITE_BACKUP_VERSION;
       exportedAt: string;
       encrypted: EncryptedBackupPayload;
+    }
+  | {
+      version: typeof SQLITE_BACKUP_VERSION;
+      exportedAt: string;
+      encrypted: EncryptedBackupPayloadV3;
     };
 
 function invalidBackup(fileName: string): AppError {
@@ -90,23 +110,23 @@ export function sqliteBackupEncryptionContext(exportedAt: string): BackupEncrypt
   };
 }
 
-export async function serializeEncryptedSqliteBackup(
+async function serializeEncryptedSqliteBackupResult(
   bytes: Uint8Array,
   exportedAt: Date,
   passphrase: string,
-): Promise<string> {
+): Promise<{ content: string; recoveryCode: string }> {
   assertBackupPassphrase(passphrase);
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_SQLITE_BACKUP_BYTES) {
     throw new AppError('INVALID_BACKUP', 'El tamaño del respaldo no es válido.');
   }
 
   const exportedAtIso = exportedAt.toISOString();
-  const encrypted = await encryptBackupPayload(
+  const { encrypted, recoveryCode } = await encryptBackupPayloadV3(
     bytes,
     passphrase,
     sqliteBackupEncryptionContext(exportedAtIso),
   );
-  const envelope: SqliteBackupEncryptedEnvelope = {
+  const envelope: SqliteBackupEncryptedV3Envelope = {
     format: SQLITE_BACKUP_FORMAT,
     version: SQLITE_BACKUP_VERSION,
     exportedAt: exportedAtIso,
@@ -116,7 +136,16 @@ export async function serializeEncryptedSqliteBackup(
   if (content.length > MAX_SQLITE_BACKUP_CONTENT_CHARS) {
     throw new AppError('INVALID_BACKUP', 'El respaldo cifrado excede el tamaño permitido.');
   }
-  return content;
+  return { content, recoveryCode };
+}
+
+/** Public v3 serializer used by the web and Tauri adapters. */
+export async function serializeEncryptedSqliteBackup(
+  bytes: Uint8Array,
+  exportedAt: Date,
+  passphrase: string,
+): Promise<{ content: string; recoveryCode: string }> {
+  return serializeEncryptedSqliteBackupResult(bytes, exportedAt, passphrase);
 }
 
 /**
@@ -166,9 +195,22 @@ export function parseSqliteBackupContent(fileName: string, content: string): Par
     };
   }
 
-  if (envelope.version === SQLITE_BACKUP_VERSION) {
+  if (envelope.version === PASSWORD_SQLITE_BACKUP_VERSION) {
     const exportedAt = parseExportedAt(envelope.exportedAt);
     const encrypted = parseEncryptedBackupPayload(envelope.encrypted);
+    if (!exportedAt || !encrypted) {
+      throw invalidBackup(fileName);
+    }
+    return {
+      version: PASSWORD_SQLITE_BACKUP_VERSION,
+      exportedAt,
+      encrypted,
+    };
+  }
+
+  if (envelope.version === SQLITE_BACKUP_VERSION) {
+    const exportedAt = parseExportedAt(envelope.exportedAt);
+    const encrypted = parseEncryptedBackupPayloadV3(envelope.encrypted);
     if (!exportedAt || !encrypted) {
       throw invalidBackup(fileName);
     }
@@ -190,19 +232,32 @@ export async function restoreSqliteBackupContent(
   fileName: string,
   content: string,
   passphrase?: string,
-): Promise<{ bytes: Uint8Array; exportedAt: Date | null; version: 1 | 2 }> {
+  recoveryCode?: string,
+): Promise<{ bytes: Uint8Array; exportedAt: Date | null; version: 1 | 2 | 3 }> {
   const parsed = parseSqliteBackupContent(fileName, content);
   if (parsed.version === LEGACY_SQLITE_BACKUP_VERSION) {
     return { bytes: parsed.bytes, exportedAt: parsed.exportedAt, version: 1 };
   }
 
-  const bytes = await decryptBackupPayload(
-    parsed.encrypted,
-    passphrase,
-    sqliteBackupEncryptionContext(parsed.exportedAt),
-  );
+  const bytes =
+    parsed.version === PASSWORD_SQLITE_BACKUP_VERSION
+      ? await decryptBackupPayload(
+          parsed.encrypted,
+          passphrase,
+          sqliteBackupEncryptionContext(parsed.exportedAt),
+        )
+      : await decryptBackupPayloadV3(
+          parsed.encrypted,
+          passphrase,
+          recoveryCode,
+          sqliteBackupEncryptionContext(parsed.exportedAt),
+        );
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_SQLITE_BACKUP_BYTES) {
     throw new AppError('INVALID_BACKUP', 'El tamaño del respaldo no es válido.', { fileName });
   }
-  return { bytes, exportedAt: new Date(parsed.exportedAt), version: 2 };
+  return {
+    bytes,
+    exportedAt: new Date(parsed.exportedAt),
+    version: parsed.version,
+  };
 }

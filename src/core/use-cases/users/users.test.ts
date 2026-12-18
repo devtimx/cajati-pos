@@ -4,8 +4,12 @@ import { InMemoryDatabase } from '../../../infrastructure/repositories/in-memory
 import { WebCryptoPinHasher } from '../../../infrastructure/security/webcrypto-pin-hasher';
 import { AuthorizeSupervisor } from '../security/authorize-supervisor';
 import { AuthenticateUser } from './authenticate-user';
+import { AuthenticateUserWithPassword } from './authenticate-user-with-password';
+import { ChangeOwnPassword } from './change-own-password';
+import { ChangeOwnPin } from './change-own-pin';
 import { CreateUser } from './create-user';
 import { ListLoginUsers } from './list-login-users';
+import { ResetUserPassword } from './reset-user-password';
 import { ResetUserPin } from './reset-user-pin';
 import { UpdateUser } from './update-user';
 
@@ -22,9 +26,13 @@ describe('users, PIN access and supervisor authorization', () => {
   let database: InMemoryDatabase;
   let now: Date;
   let authenticate: AuthenticateUser;
+  let authenticateWithPassword: AuthenticateUserWithPassword;
   let createUser: CreateUser;
   let updateUser: UpdateUser;
   let resetPin: ResetUserPin;
+  let resetPassword: ResetUserPassword;
+  let changeOwnPin: ChangeOwnPin;
+  let changeOwnPassword: ChangeOwnPassword;
   let authorizeSupervisor: AuthorizeSupervisor;
   let listLoginUsers: ListLoginUsers;
 
@@ -34,18 +42,33 @@ describe('users, PIN access and supervisor authorization', () => {
     const clock = { now: () => now };
     const idGenerator = sequentialIds();
     const pinHasher = new WebCryptoPinHasher(10_000);
+    const fastHasher = new WebCryptoPinHasher(10_000);
     authenticate = new AuthenticateUser({
       unitOfWork: database,
-      pinHasher: new WebCryptoPinHasher(),
+      pinHasher: fastHasher,
+      clock,
+      idGenerator,
+    });
+    authenticateWithPassword = new AuthenticateUserWithPassword({
+      unitOfWork: database,
+      pinHasher: fastHasher,
       clock,
       idGenerator,
     });
     createUser = new CreateUser({ unitOfWork: database, pinHasher, clock, idGenerator });
     updateUser = new UpdateUser({ unitOfWork: database, clock, idGenerator });
     resetPin = new ResetUserPin({ unitOfWork: database, pinHasher, clock, idGenerator });
+    resetPassword = new ResetUserPassword({ unitOfWork: database, pinHasher, clock, idGenerator });
+    changeOwnPin = new ChangeOwnPin({ unitOfWork: database, pinHasher, clock, idGenerator });
+    changeOwnPassword = new ChangeOwnPassword({
+      unitOfWork: database,
+      pinHasher,
+      clock,
+      idGenerator,
+    });
     authorizeSupervisor = new AuthorizeSupervisor({
       unitOfWork: database,
-      pinHasher: new WebCryptoPinHasher(),
+      pinHasher,
       clock,
       idGenerator,
     });
@@ -113,12 +136,77 @@ describe('users, PIN access and supervisor authorization', () => {
       expect(database.state.auditLogs).toHaveLength(0);
     });
 
+    it('permite iniciar sesión con contraseña opcional y audita sin exponerla', async () => {
+      const created = await createUser.execute({
+        actorUserId: 'user-admin',
+        name: 'Luis Password',
+        role: 'CASHIER',
+        pin: '4321',
+        password: 'ClaveSegura1',
+      });
+      expect(created.passwordHash).not.toBeNull();
+      expect(created.passwordHash).not.toContain('ClaveSegura1');
+      const directory = await listLoginUsers.execute();
+      expect(directory.find((entry) => entry.id === created.id)?.hasPassword).toBe(true);
+      expect(directory.find((entry) => entry.id === 'user-ana')?.hasPassword).toBe(false);
+
+      const user = await authenticateWithPassword.execute({
+        userId: created.id,
+        password: 'ClaveSegura1',
+      });
+      expect(user.id).toBe(created.id);
+      const audit = database.state.auditLogs.at(-1);
+      expect(audit).toMatchObject({ action: 'USER_LOGIN', entityId: created.id });
+      expect(audit?.detailsJson ?? '').not.toContain('ClaveSegura1');
+    });
+
+    it('rechaza contraseña incorrecta o ausente y comparte el bloqueo con el PIN', async () => {
+      const created = await createUser.execute({
+        actorUserId: 'user-admin',
+        name: 'Luis Password',
+        role: 'CASHIER',
+        pin: '4321',
+        password: 'ClaveSegura1',
+      });
+      await expect(
+        authenticateWithPassword.execute({ userId: 'user-ana', password: 'ClaveSegura1' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PASSWORD' });
+
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        await expect(
+          authenticateWithPassword.execute({ userId: created.id, password: 'Incorrecta1' }),
+        ).rejects.toMatchObject({ code: 'INVALID_PASSWORD' });
+      }
+      await expect(
+        authenticateWithPassword.execute({ userId: created.id, password: 'Incorrecta1' }),
+      ).rejects.toMatchObject({ code: 'USER_LOCKED' });
+      await expect(
+        authenticate.execute({ userId: created.id, pin: '4321' }),
+      ).rejects.toMatchObject({ code: 'USER_LOCKED' });
+
+      now = new Date(FIXED_DATE.getTime() + 6 * 60_000);
+      const recovered = await authenticate.execute({ userId: created.id, pin: '4321' });
+      expect(recovered.id).toBe(created.id);
+      expect((await database.repositories.users.findById(created.id))?.lockedUntil).toBeNull();
+    });
+
+    it('valida el formato de contraseña al iniciar sesión', async () => {
+      await expect(
+        authenticateWithPassword.execute({ userId: 'user-ana', password: 'corta' }),
+      ).rejects.toMatchObject({ name: 'ZodError' });
+      await expect(
+        authenticateWithPassword.execute({ userId: 'user-ana', password: 'sololetras' }),
+      ).rejects.toMatchObject({ name: 'ZodError' });
+      expect(database.state.auditLogs).toHaveLength(0);
+    });
+
     it('lista solo usuarios activos y sin hashes de PIN', async () => {
       database.state.users[1]!.active = false;
       const directory = await listLoginUsers.execute();
 
       expect(directory.map((entry) => entry.id)).toEqual(['user-ana', 'user-sofia']);
       expect(directory.every((entry) => !('pinHash' in entry))).toBe(true);
+      expect(directory.every((entry) => entry.hasPassword === false)).toBe(true);
     });
   });
 
@@ -271,6 +359,84 @@ describe('users, PIN access and supervisor authorization', () => {
       expect(database.state.auditLogs.some((entry) => entry.action === 'USER_PIN_RESET')).toBe(
         true,
       );
+    });
+
+    it('un administrador puede restablecer la contraseña sin conocer la anterior', async () => {
+      await expect(
+        resetPassword.execute({
+          actorUserId: 'user-sofia',
+          userId: 'user-ana',
+          password: 'NuevaClave1',
+        }),
+      ).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+
+      await resetPassword.execute({
+        actorUserId: 'user-admin',
+        userId: 'user-ana',
+        password: 'NuevaClave1',
+      });
+      const stored = await database.repositories.users.findById('user-ana');
+      expect(stored?.passwordHash).not.toBeNull();
+      expect(stored?.passwordHash).not.toContain('NuevaClave1');
+      const loggedIn = await authenticateWithPassword.execute({
+        userId: 'user-ana',
+        password: 'NuevaClave1',
+      });
+      expect(loggedIn.id).toBe('user-ana');
+      expect(
+        database.state.auditLogs.some((entry) => entry.action === 'USER_PASSWORD_RESET'),
+      ).toBe(true);
+    });
+
+    it('el usuario cambia su propio PIN verificando el actual y el anterior deja de servir', async () => {
+      await expect(
+        changeOwnPin.execute({ userId: 'user-ana', currentPin: '0000', newPin: '5678' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PIN' });
+      expect((await database.repositories.users.findById('user-ana'))?.failedPinAttempts).toBe(1);
+
+      await changeOwnPin.execute({ userId: 'user-ana', currentPin: '1234', newPin: '5678' });
+      expect((await database.repositories.users.findById('user-ana'))?.failedPinAttempts).toBe(0);
+      await expect(
+        authenticate.execute({ userId: 'user-ana', pin: '1234' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PIN' });
+      await expect(
+        authenticate.execute({ userId: 'user-ana', pin: '5678' }),
+      ).resolves.toMatchObject({ id: 'user-ana' });
+      expect(database.state.auditLogs.some((entry) => entry.action === 'USER_PIN_CHANGED')).toBe(
+        true,
+      );
+    });
+
+    it('el usuario establece o cambia su contraseña con el PIN actual y valida formato', async () => {
+      await expect(
+        changeOwnPassword.execute({
+          userId: 'user-ana',
+          currentPin: '1234',
+          newPassword: 'sin-numero',
+        }),
+      ).rejects.toMatchObject({ name: 'ZodError' });
+
+      await expect(
+        changeOwnPassword.execute({
+          userId: 'user-ana',
+          currentPin: '0000',
+          newPassword: 'ClaveNueva1',
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_PIN' });
+
+      const changed = await changeOwnPassword.execute({
+        userId: 'user-ana',
+        currentPin: '1234',
+        newPassword: 'ClaveNueva1',
+      });
+      expect(changed.passwordHash).not.toBeNull();
+      await expect(
+        authenticateWithPassword.execute({ userId: 'user-ana', password: 'ClaveNueva1' }),
+      ).resolves.toMatchObject({ id: 'user-ana' });
+      expect(
+        database.state.auditLogs.some((entry) => entry.action === 'USER_PASSWORD_CHANGED'),
+      ).toBe(true);
+      expect(database.state.auditLogs.at(-1)?.detailsJson ?? '').not.toContain('ClaveNueva1');
     });
   });
 

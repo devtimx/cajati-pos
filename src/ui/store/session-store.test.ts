@@ -14,6 +14,7 @@ function fullUser(): User {
     role: 'ADMIN',
     active: true,
     pinHash: 'pbkdf2$secret-hash',
+    passwordHash: null,
     failedPinAttempts: 0,
     lockedUntil: null,
   };
@@ -88,5 +89,48 @@ describe('session store sanitization', () => {
     expect(useSessionStore.getState().user).toBeNull();
     expect(useSessionStore.getState().activeShift).toBeNull();
     expect(() => requireSessionUser()).toThrow();
+  });
+
+  it('tracks inactivity and resets the timer on activity', () => {
+    const store = useSessionStore.getState();
+    store.setUser(toSessionUser(fullUser()));
+    const startedAt = useSessionStore.getState().lastActivityAt;
+    expect(startedAt).not.toBeNull();
+
+    store.touchActivity(1_000);
+    expect(useSessionStore.getState().lastActivityAt).toBe(1_000);
+    expect(useSessionStore.getState().isInactive(1_000 + 14 * 60 * 1000)).toBe(false);
+    expect(useSessionStore.getState().isInactive(1_000 + 15 * 60 * 1000)).toBe(true);
+
+    store.signOut();
+    expect(useSessionStore.getState().lastActivityAt).toBeNull();
+    expect(useSessionStore.getState().isInactive(999_999_999)).toBe(false);
+  });
+
+  it('revalidates identity without dropping the active shift', () => {
+    const store = useSessionStore.getState();
+    store.setUser(toSessionUser(fullUser()));
+    store.setActiveShift({
+      id: 'shift-keep',
+      userId: 'user-admin',
+      openedAt: new Date(),
+      closedAt: null,
+      openingCashCents: 0,
+      expectedCashCents: null,
+      declaredCashCents: null,
+      differenceCents: null,
+      notes: null,
+      status: 'OPEN',
+    });
+
+    store.refreshUser({ ...toSessionUser(fullUser()), name: 'Diego Actualizado' });
+    expect(useSessionStore.getState().user?.name).toBe('Diego Actualizado');
+    expect(useSessionStore.getState().activeShift?.id).toBe('shift-keep');
+    expect(Object.keys(useSessionStore.getState().user ?? {}).sort()).toEqual([
+      'active',
+      'id',
+      'name',
+      'role',
+    ]);
   });
 });

@@ -20,6 +20,7 @@ const syncStatusSchema = z.enum(['LOCAL', 'PENDING', 'SYNCED']);
 const roleSchema = z.enum(['ADMIN', 'SUPERVISOR', 'CASHIER']);
 const paymentMethodSchema = z.enum(['CASH', 'CARD', 'TRANSFER', 'VOUCHER', 'CREDIT']);
 const customerPaymentMethodSchema = paymentMethodSchema.exclude(['CREDIT']);
+const unitSchema = z.enum(['PIECE', 'KG', 'LITER', 'PACKAGE']);
 
 const userSchema = z.object({
   id: idSchema,
@@ -27,6 +28,13 @@ const userSchema = z.object({
   role: roleSchema,
   active: z.boolean(),
   pinHash: z.string().min(1),
+  // Optional so backups created before password login remain restorable.
+  passwordHash: z
+    .string()
+    .min(1)
+    .nullable()
+    .optional()
+    .transform((value) => value ?? null),
   failedPinAttempts: z.number().int().min(0).safe(),
   lockedUntil: nullableDateSchema,
 });
@@ -106,7 +114,15 @@ const cashMovementSchema = z.object({
   id: idSchema,
   shiftId: idSchema,
   userId: idSchema,
-  type: z.enum(['OPENING', 'SALE', 'SALE_CANCEL', 'WITHDRAWAL', 'DEPOSIT', 'EXPENSE']),
+  type: z.enum([
+    'OPENING',
+    'SALE',
+    'SALE_CANCEL',
+    'SALE_REFUND',
+    'WITHDRAWAL',
+    'DEPOSIT',
+    'EXPENSE',
+  ]),
   amountCents: nonNegativeIntSchema,
   referenceType: nullableTextSchema,
   referenceId: nullableTextSchema,
@@ -131,6 +147,8 @@ const saleLineSchema = z.object({
   saleId: idSchema,
   productId: idSchema,
   productNameSnapshot: z.string().min(1),
+  // Optional so backups created before unit snapshots remain restorable.
+  unit: unitSchema.optional().default('PIECE'),
   quantity: quantitySchema.positive(),
   unitPriceCents: nonNegativeIntSchema,
   unitCostCents: nonNegativeIntSchema,
@@ -165,9 +183,64 @@ const saleSchema = z.object({
   changeCents: nonNegativeIntSchema,
   notes: nullableTextSchema,
   status: z.enum(['COMPLETED', 'CANCELLED']),
+  // Optional so backups created before cancellation metadata remain restorable.
+  cancelledAt: nullableDateSchema.optional().transform((value) => value ?? null),
+  cancelledByUserId: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((value) => value ?? null),
+  cancellationReason: nullableTextSchema.optional().transform((value) => value ?? null),
+  cancelledInShiftId: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((value) => value ?? null),
   createdAt: dateSchema,
   lines: z.array(saleLineSchema),
   payments: z.array(salePaymentSchema),
+});
+
+const saleReturnItemSchema = z.object({
+  id: idSchema,
+  returnId: idSchema,
+  saleLineId: idSchema,
+  productId: idSchema,
+  productNameSnapshot: z.string().min(1),
+  unit: unitSchema.optional().default('PIECE'),
+  quantity: quantitySchema.positive(),
+  unitPriceCents: nonNegativeIntSchema,
+  unitCostCents: nonNegativeIntSchema,
+  discountCents: nonNegativeIntSchema,
+  subtotalCents: nonNegativeIntSchema,
+  taxIvaCents: nonNegativeIntSchema,
+  taxIepsCents: nonNegativeIntSchema,
+  totalCents: nonNegativeIntSchema,
+});
+
+const saleReturnPaymentSchema = z.object({
+  id: idSchema,
+  returnId: idSchema,
+  method: paymentMethodSchema,
+  amountCents: positiveIntSchema,
+  reference: nullableTextSchema,
+});
+
+const saleReturnSchema = z.object({
+  id: idSchema,
+  saleId: idSchema,
+  shiftId: idSchema,
+  userId: idSchema,
+  reason: z.string().min(1),
+  subtotalCents: nonNegativeIntSchema,
+  taxIvaCents: nonNegativeIntSchema,
+  taxIepsCents: nonNegativeIntSchema,
+  discountCents: nonNegativeIntSchema,
+  totalCents: nonNegativeIntSchema,
+  createdAt: dateSchema,
+  items: z.array(saleReturnItemSchema),
+  payments: z.array(saleReturnPaymentSchema),
+  syncStatus: syncStatusSchema,
 });
 
 const inventoryMovementSchema = z.object({
@@ -199,6 +272,8 @@ export const inMemoryStateSchema = z.object({
   customerPayments: z.array(customerPaymentSchema),
   shifts: z.array(cashShiftSchema),
   sales: z.array(saleSchema),
+  // Optional so backups created before partial returns remain restorable.
+  saleReturns: z.array(saleReturnSchema).optional().default([]),
   inventoryMovements: z.array(inventoryMovementSchema),
   cashMovements: z.array(cashMovementSchema),
   auditLogs: z.array(auditLogSchema),

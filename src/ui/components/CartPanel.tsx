@@ -1,7 +1,7 @@
 import { Check, NotebookPen, Percent, ReceiptText, Trash2 } from 'lucide-react';
-import { useState } from 'react';
-import type { CartTotals } from '../../core/domain/cart';
-import { formatCents } from '../../core/domain/money';
+import { useEffect, useState } from 'react';
+import { PREDEFINED_DISCOUNT_BASIS_POINTS, type CartTotals } from '../../core/domain/cart';
+import { formatCents, percentOfCents } from '../../core/domain/money';
 import { formatQuantity, unitLabel } from '../lib/format';
 import { centsToInput, parseMoneyInput } from '../lib/money-input';
 import { usePosStore } from '../store/pos-store';
@@ -46,11 +46,21 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
   const openPayment = usePosStore((state) => state.openPayment);
   const clearCart = usePosStore((state) => state.clearCart);
   const setLineDiscount = usePosStore((state) => state.setLineDiscount);
+  const setGlobalDiscount = usePosStore((state) => state.setGlobalDiscount);
   const showNotice = usePosStore((state) => state.showNotice);
   const [editingDiscountId, setEditingDiscountId] = useState<string | null>(null);
   const [discountInput, setDiscountInput] = useState('');
+  const [globalDiscountInput, setGlobalDiscountInput] = useState('');
 
   const itemCount = totals?.itemCount ?? 0;
+  const appliedGlobalDiscountCents = totals?.globalDiscountCents ?? 0;
+  const discountBaseCents = totals?.preGlobalAmountCents ?? 0;
+
+  useEffect(() => {
+    setGlobalDiscountInput(
+      appliedGlobalDiscountCents > 0 ? centsToInput(appliedGlobalDiscountCents) : '',
+    );
+  }, [appliedGlobalDiscountCents]);
 
   const startDiscountEdit = (productId: string, currentDiscountCents: number) => {
     setEditingDiscountId(productId);
@@ -73,6 +83,33 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
     setLineDiscount(productId, parsed);
     setEditingDiscountId(null);
     setDiscountInput('');
+  };
+
+  const applyGlobalDiscount = () => {
+    const parsed = globalDiscountInput.trim() === '' ? 0 : parseMoneyInput(globalDiscountInput);
+    if (parsed === null) {
+      showNotice('Ingresa un descuento global válido en pesos.', 'error');
+      return;
+    }
+    if (parsed > discountBaseCents) {
+      showNotice(
+        `El descuento global no puede exceder el importe del ticket (${formatCents(discountBaseCents)}).`,
+        'error',
+      );
+      return;
+    }
+    setGlobalDiscount(parsed);
+  };
+
+  const applyGlobalDiscountPercent = (basisPoints: number) => {
+    const next = percentOfCents(discountBaseCents, basisPoints);
+    setGlobalDiscount(next);
+    setGlobalDiscountInput(next > 0 ? centsToInput(next) : '');
+  };
+
+  const clearGlobalDiscount = () => {
+    setGlobalDiscount(0);
+    setGlobalDiscountInput('');
   };
 
   return (
@@ -135,10 +172,16 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
                         <span className="mx-1.5 text-line">×</span>
                         {formatQuantity(line.quantity)} {unitLabel(entry.product.unit)}
                       </p>
-                      {line.discountCents > 0 && (
+                      {line.manualDiscountCents > 0 && (
                         <p className="mt-1 inline-flex items-center gap-1 rounded-full border border-warning/30 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning">
                           <Percent size={11} aria-hidden="true" />
-                          Descuento manual − {formatCents(line.discountCents)}
+                          Descuento manual − {formatCents(line.manualDiscountCents)}
+                        </p>
+                      )}
+                      {line.globalDiscountCents > 0 && (
+                        <p className="mt-1 inline-flex items-center gap-1 rounded-full border border-warning/30 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning">
+                          <Percent size={11} aria-hidden="true" />
+                          Descuento global − {formatCents(line.globalDiscountCents)}
                         </p>
                       )}
                       {(line.iepsCents > 0 || line.ivaExempt) && (
@@ -175,7 +218,7 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
                       </span>
                       <button
                         type="button"
-                        onClick={() => startDiscountEdit(line.productId, line.discountCents)}
+                        onClick={() => startDiscountEdit(line.productId, line.manualDiscountCents)}
                         aria-label={`Aplicar descuento manual a ${line.productName}`}
                         className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-line px-2 py-1 text-[10px] font-semibold text-muted transition-colors hover:border-warning/40 hover:bg-warning/10 hover:text-warning"
                       >
@@ -212,7 +255,27 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
                         <Check size={13} aria-hidden="true" />
                         Aplicar
                       </button>
-                      {line.discountCents > 0 && (
+                      <div className="flex w-full flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-semibold text-subtle">Porcentaje:</span>
+                        {PREDEFINED_DISCOUNT_BASIS_POINTS.map((basisPoints) => {
+                          const next = percentOfCents(line.grossCents, basisPoints);
+                          return (
+                            <button
+                              key={basisPoints}
+                              type="button"
+                              onClick={() => {
+                                setLineDiscount(line.productId, next);
+                                setDiscountInput(centsToInput(next));
+                              }}
+                              aria-label={`Aplicar ${basisPoints / 100}% a ${line.productName}`}
+                              className="h-7 rounded-lg border border-line bg-panel px-2 text-[10px] font-bold text-muted transition-colors hover:border-warning/40 hover:bg-warning/10 hover:text-warning"
+                            >
+                              {basisPoints / 100}%
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {line.manualDiscountCents > 0 && (
                         <button
                           type="button"
                           onClick={() => {
@@ -245,14 +308,86 @@ export function CartPanel({ totals, shiftOpen }: CartPanelProps) {
       </div>
 
       <footer className="border-t border-line bg-panel-soft/45 px-5 pb-5 pt-4">
+        {cart.length > 0 && totals && (
+          <div className="mb-3 rounded-2xl border border-line bg-panel p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.12em] text-muted">
+                <Percent size={13} aria-hidden="true" />
+                Descuento global
+              </span>
+              {appliedGlobalDiscountCents > 0 && (
+                <button
+                  type="button"
+                  onClick={clearGlobalDiscount}
+                  className="rounded-lg px-2 py-1 text-[10px] font-semibold text-muted transition-colors hover:bg-danger/10 hover:text-danger"
+                >
+                  Quitar
+                </button>
+              )}
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {PREDEFINED_DISCOUNT_BASIS_POINTS.map((basisPoints) => (
+                <button
+                  key={basisPoints}
+                  type="button"
+                  disabled={discountBaseCents <= 0}
+                  onClick={() => applyGlobalDiscountPercent(basisPoints)}
+                  aria-label={`Aplicar ${basisPoints / 100}% de descuento global`}
+                  className="h-8 rounded-lg border border-line bg-panel-soft px-2.5 text-[11px] font-bold text-muted transition-colors hover:border-warning/40 hover:bg-warning/10 hover:text-warning disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {basisPoints / 100}%
+                </button>
+              ))}
+            </div>
+            <div className="mt-2 flex items-center gap-2">
+              <div className="relative flex-1">
+                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-muted">
+                  $
+                </span>
+                <input
+                  value={globalDiscountInput}
+                  onChange={(event) => setGlobalDiscountInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      applyGlobalDiscount();
+                    }
+                  }}
+                  inputMode="decimal"
+                  autoComplete="off"
+                  aria-label="Descuento global en pesos"
+                  placeholder="0.00"
+                  className="tabular h-9 w-full rounded-lg border border-line bg-canvas pl-7 pr-2 text-right text-sm font-bold text-ink outline-none placeholder:text-subtle focus:border-warning/60"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={applyGlobalDiscount}
+                className="inline-flex h-9 items-center gap-1 rounded-lg bg-warning px-3 text-[11px] font-bold text-canvas transition-opacity hover:opacity-90"
+              >
+                <Check size={13} aria-hidden="true" />
+                Aplicar
+              </button>
+            </div>
+            <p className="mt-1.5 text-[10px] leading-4 text-subtle">
+              Se reparte proporcionalmente entre las líneas antes de impuestos. Requiere autorización de supervisor al cobrar.
+            </p>
+          </div>
+        )}
         <div className="space-y-2">
           <SummaryRow label="Subtotal" value={formatCents(totals?.subtotalCents ?? 0)} />
           <SummaryRow label="IVA" value={formatCents(totals?.taxIvaCents ?? 0)} />
           <SummaryRow label="IEPS" value={formatCents(totals?.taxIepsCents ?? 0)} />
-          {(totals?.discountCents ?? 0) > 0 && (
+          {(totals?.manualDiscountCents ?? 0) > 0 && (
             <SummaryRow
-              label="Descuento"
-              value={`− ${formatCents(totals?.discountCents ?? 0)}`}
+              label="Descuento manual"
+              value={`− ${formatCents(totals?.manualDiscountCents ?? 0)}`}
+            />
+          )}
+          {(totals?.globalDiscountCents ?? 0) > 0 && (
+            <SummaryRow
+              label="Descuento global"
+              value={`− ${formatCents(totals?.globalDiscountCents ?? 0)}`}
             />
           )}
           <div className="!mt-3 border-t border-dashed border-line pt-3">

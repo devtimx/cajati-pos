@@ -21,11 +21,22 @@ const ROLE_LABELS: Record<UserRole, string> = {
 
 const PIN_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'clear', '0', 'back'];
 
+type LoginMethod = 'pin' | 'password';
+
+function errorMessage(caught: unknown): string {
+  if (isAppError(caught)) {
+    return caught.message;
+  }
+  return caught instanceof Error ? caught.message : 'No se pudo iniciar sesión.';
+}
+
 export function LoginScreen({ onLogin, demo = false, volatile = false, notice }: LoginScreenProps) {
   const [users, setUsers] = useState<LoginUserSummary[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(true);
   const [selected, setSelected] = useState<LoginUserSummary | null>(null);
+  const [method, setMethod] = useState<LoginMethod>('pin');
   const [pin, setPin] = useState('');
+  const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -56,11 +67,18 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
 
   const chooseUser = (user: LoginUserSummary) => {
     setSelected(user);
+    setMethod('pin');
     setPin('');
+    setPassword('');
     setError(null);
   };
 
-  const submit = async (candidatePin = pin) => {
+  const resetCredentials = () => {
+    setPin('');
+    setPassword('');
+  };
+
+  const submitPin = async (candidatePin = pin) => {
     if (!selected || submitting || candidatePin.length < 4) {
       return;
     }
@@ -74,16 +92,47 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
       onLogin(toSessionUser(user));
     } catch (caught) {
       setPin('');
-      setError(
-        isAppError(caught)
-          ? caught.message
-          : caught instanceof Error
-            ? caught.message
-            : 'No se pudo iniciar sesión.',
-      );
+      setError(errorMessage(caught));
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const submitPassword = async () => {
+    if (!selected || submitting || password.length === 0) {
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const user = await appContainer.authenticateUserWithPassword.execute({
+        userId: selected.id,
+        password,
+      });
+      onLogin(toSessionUser(user));
+    } catch (caught) {
+      setPassword('');
+      setError(errorMessage(caught));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const submit = () => {
+    if (method === 'password') {
+      void submitPassword();
+      return;
+    }
+    void submitPin();
+  };
+
+  const switchMethod = (next: LoginMethod) => {
+    if (submitting || next === method) {
+      return;
+    }
+    setMethod(next);
+    resetCredentials();
+    setError(null);
   };
 
   const pressKey = (key: string) => {
@@ -100,6 +149,8 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
     }
     setPin((current) => (current.length >= 6 ? current : current + key));
   };
+
+  const canSubmit = method === 'password' ? password.length > 0 : pin.length >= 4;
 
   return (
     <div className="flex min-h-dvh items-center justify-center bg-canvas p-4">
@@ -121,15 +172,15 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
               Bienvenido de nuevo
             </h1>
             <p className="mt-2 max-w-sm text-sm leading-6 text-muted">
-              Selecciona tu cuenta e ingresa tu PIN para abrir la caja. Todo se valida localmente,
-              incluso sin conexión a internet.
+              Selecciona tu cuenta e ingresa tu PIN o contraseña para abrir la caja. Todo se valida
+              localmente, incluso sin conexión a internet.
             </p>
           </div>
 
           <div className="space-y-3 text-[11px] text-muted">
             <p className="flex items-center gap-2">
               <ShieldCheck size={15} className="text-accent" aria-hidden="true" />
-              PIN protegido con PBKDF2-SHA256 y bloqueo tras 5 intentos.
+              Credenciales protegidas con PBKDF2-SHA256 y bloqueo tras 5 intentos.
             </p>
             <p className="flex items-center gap-2">
               <Store size={15} className="text-accent" aria-hidden="true" />
@@ -145,16 +196,17 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
                 PIN <span className="font-bold text-ink">2468</span>
               </>
             ) : (
-              <>El PIN de cada usuario se valida localmente contra su hash PBKDF2.</>
+              <>Cada credencial se valida localmente contra su hash PBKDF2.</>
             )}
           </div>
 
-          {volatile && (
+          {(volatile || notice) && (
             <p
               role="status"
               className="rounded-2xl border border-warning/40 bg-warning/5 px-3 py-2 text-[10px] font-medium leading-4 text-warning"
             >
-              {notice ?? 'Los datos de esta sesión no se conservarán al recargar.'}
+              {notice ??
+                (volatile ? 'Los datos de esta sesión no se conservarán al recargar.' : null)}
             </p>
           )}
         </section>
@@ -194,6 +246,7 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
                           </span>
                           <span className="block text-[11px] text-subtle">
                             {ROLE_LABELS[user.role]}
+                            {user.hasPassword ? ' · PIN o contraseña' : ' · PIN'}
                           </span>
                         </span>
                       </button>
@@ -214,7 +267,8 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
                 type="button"
                 onClick={() => {
                   setSelected(null);
-                  setPin('');
+                  setMethod('pin');
+                  resetCredentials();
                   setError(null);
                 }}
                 className="text-[11px] font-semibold text-muted transition-colors hover:text-ink"
@@ -232,52 +286,126 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
                 </div>
               </div>
 
-              <label htmlFor="login-pin" className="mt-6 block text-[11px] font-bold uppercase tracking-[0.14em] text-muted">
-                PIN de acceso
-              </label>
-              <input
-                id="login-pin"
-                type="password"
-                inputMode="numeric"
-                autoComplete="off"
-                autoFocus
-                value={pin}
-                maxLength={6}
-                onChange={(event) => {
-                  setPin(event.target.value.replace(/\D/g, '').slice(0, 6));
-                  setError(null);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    void submit();
-                  }
-                }}
-                className="tabular mt-2 h-14 w-full rounded-xl border border-line bg-canvas px-4 text-center text-2xl font-bold tracking-[0.5em] text-ink outline-none transition-colors focus:border-accent/70"
-              />
-
-              <div className="mt-3 grid grid-cols-3 gap-2">
-                {PIN_KEYS.map((key) => (
+              {selected.hasPassword && (
+                <div
+                  role="group"
+                  aria-label="Método de acceso"
+                  className="mt-5 grid grid-cols-2 gap-2"
+                >
                   <button
-                    key={key}
                     type="button"
                     disabled={submitting}
-                    onClick={() => pressKey(key)}
-                    className="flex h-12 items-center justify-center rounded-xl border border-line bg-panel-soft/60 text-lg font-bold text-ink transition-colors hover:bg-elevated disabled:opacity-40"
-                    aria-label={
-                      key === 'clear' ? 'Borrar todo' : key === 'back' ? 'Borrar último' : `Tecla ${key}`
-                    }
+                    onClick={() => switchMethod('pin')}
+                    className={[
+                      'h-9 rounded-xl border text-[11px] font-semibold transition-colors',
+                      method === 'pin'
+                        ? 'border-accent/60 bg-accent/10 text-accent'
+                        : 'border-line bg-panel-soft/50 text-muted hover:text-ink',
+                    ].join(' ')}
                   >
-                    {key === 'back' ? (
-                      <Delete size={18} aria-hidden="true" />
-                    ) : key === 'clear' ? (
-                      <span className="text-xs font-semibold">Limpiar</span>
-                    ) : (
-                      key
-                    )}
+                    Usar PIN
                   </button>
-                ))}
-              </div>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => switchMethod('password')}
+                    className={[
+                      'h-9 rounded-xl border text-[11px] font-semibold transition-colors',
+                      method === 'password'
+                        ? 'border-accent/60 bg-accent/10 text-accent'
+                        : 'border-line bg-panel-soft/50 text-muted hover:text-ink',
+                    ].join(' ')}
+                  >
+                    Usar contraseña
+                  </button>
+                </div>
+              )}
+
+              {method === 'password' ? (
+                <>
+                  <label
+                    htmlFor="login-password"
+                    className="mt-6 block text-[11px] font-bold uppercase tracking-[0.14em] text-muted"
+                  >
+                    Contraseña
+                  </label>
+                  <input
+                    id="login-password"
+                    type="password"
+                    autoComplete="current-password"
+                    autoFocus
+                    value={password}
+                    maxLength={128}
+                    onChange={(event) => {
+                      setPassword(event.target.value);
+                      setError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        submit();
+                      }
+                    }}
+                    className="mt-2 h-14 w-full rounded-xl border border-line bg-canvas px-4 text-base font-semibold text-ink outline-none transition-colors focus:border-accent/70"
+                  />
+                </>
+              ) : (
+                <>
+                  <label
+                    htmlFor="login-pin"
+                    className="mt-6 block text-[11px] font-bold uppercase tracking-[0.14em] text-muted"
+                  >
+                    PIN de acceso
+                  </label>
+                  <input
+                    id="login-pin"
+                    type="password"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    autoFocus
+                    value={pin}
+                    maxLength={6}
+                    onChange={(event) => {
+                      setPin(event.target.value.replace(/\D/g, '').slice(0, 6));
+                      setError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        submit();
+                      }
+                    }}
+                    className="tabular mt-2 h-14 w-full rounded-xl border border-line bg-canvas px-4 text-center text-2xl font-bold tracking-[0.5em] text-ink outline-none transition-colors focus:border-accent/70"
+                  />
+
+                  <div className="mt-3 grid grid-cols-3 gap-2">
+                    {PIN_KEYS.map((key) => (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => pressKey(key)}
+                        className="flex h-12 items-center justify-center rounded-xl border border-line bg-panel-soft/60 text-lg font-bold text-ink transition-colors hover:bg-elevated disabled:opacity-40"
+                        aria-label={
+                          key === 'clear'
+                            ? 'Borrar todo'
+                            : key === 'back'
+                              ? 'Borrar último'
+                              : `Tecla ${key}`
+                        }
+                      >
+                        {key === 'back' ? (
+                          <Delete size={18} aria-hidden="true" />
+                        ) : key === 'clear' ? (
+                          <span className="text-xs font-semibold">Limpiar</span>
+                        ) : (
+                          key
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
 
               {error && (
                 <div
@@ -290,8 +418,8 @@ export function LoginScreen({ onLogin, demo = false, volatile = false, notice }:
 
               <button
                 type="button"
-                disabled={pin.length < 4 || submitting}
-                onClick={() => void submit()}
+                disabled={!canSubmit || submitting}
+                onClick={submit}
                 className="mt-4 flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-accent px-4 text-sm font-bold text-canvas transition-colors hover:bg-[#34d36f] disabled:cursor-not-allowed disabled:bg-panel-soft disabled:text-subtle"
               >
                 {submitting ? (

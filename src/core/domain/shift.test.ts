@@ -42,6 +42,9 @@ function createSale(
     changeCents: 0,
     notes: null,
     status: 'COMPLETED',
+    cancelledAt: null,
+    cancelledByUserId: null,
+    cancellationReason: null,
     createdAt: new Date('2026-12-14T10:00:00.000Z'),
     lines: [],
     payments: payments.map(([method, amountCents], index) => ({
@@ -152,5 +155,30 @@ describe('summarizeShift', () => {
       { method: 'VOUCHER', count: 0, amountCents: 0 },
       { method: 'CREDIT', count: 1, amountCents: 7_000 },
     ]);
+  });
+
+  it('muestra SALE_CANCEL como informativo sin restarlo dos veces del efectivo esperado', () => {
+    const shift = createShift();
+    const sales = [
+      createSale('sale-1', [['CASH', 5_000]]),
+      createSale('sale-2', [['CASH', 10_000]], { status: 'CANCELLED' }),
+    ];
+    const movements = [
+      createMovement('open', 'OPENING', 50_000),
+      createMovement('cancel', 'SALE_CANCEL', 10_000),
+      createMovement('deposit', 'DEPOSIT', 1_000),
+    ];
+
+    const summary = summarizeShift(shift, sales, movements, GENERATED_AT);
+
+    expect(summary.salesCount).toBe(1);
+    expect(summary.grossSalesCents).toBe(5_000);
+    expect(summary.cashSalesCents).toBe(5_000);
+    expect(summary.movements.map((movement) => movement.type)).toEqual([
+      'SALE_CANCEL',
+      'DEPOSIT',
+    ]);
+    expect(summary.depositsCents).toBe(1_000);
+    expect(summary.expectedCashCents).toBe(56_000);
   });
 });

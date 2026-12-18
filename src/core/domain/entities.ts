@@ -9,6 +9,7 @@ export type CashMovementType =
   | 'OPENING'
   | 'SALE'
   | 'SALE_CANCEL'
+  | 'SALE_REFUND'
   | 'WITHDRAWAL'
   | 'DEPOSIT'
   | 'EXPENSE';
@@ -20,6 +21,8 @@ export interface User {
   role: UserRole;
   active: boolean;
   pinHash: string;
+  /** PBKDF2 hash for optional password login; never stored in UI session. */
+  passwordHash: string | null;
   failedPinAttempts: number;
   lockedUntil: Date | null;
 }
@@ -133,6 +136,7 @@ export interface SaleLine {
   saleId: string;
   productId: string;
   productNameSnapshot: string;
+  unit: ProductUnit;
   quantity: number;
   unitPriceCents: number;
   unitCostCents: number;
@@ -167,9 +171,58 @@ export interface Sale {
   changeCents: number;
   notes: string | null;
   status: SaleStatus;
+  cancelledAt: Date | null;
+  cancelledByUserId: string | null;
+  cancellationReason: string | null;
+  /** Shift where a cancellation/refund was processed when it differs from `shiftId`. */
+  cancelledInShiftId?: string | null;
   createdAt: Date;
   lines: SaleLine[];
   payments: SalePayment[];
+}
+
+/** One line of a partial return, already prorated in integer centavos. */
+export interface SaleReturnItem {
+  id: string;
+  returnId: string;
+  saleLineId: string;
+  productId: string;
+  productNameSnapshot: string;
+  unit: ProductUnit;
+  quantity: number;
+  unitPriceCents: number;
+  unitCostCents: number;
+  discountCents: number;
+  subtotalCents: number;
+  taxIvaCents: number;
+  taxIepsCents: number;
+  totalCents: number;
+}
+
+/** Refund paid back through a specific payment method proportional to the sale. */
+export interface SaleReturnPayment {
+  id: string;
+  returnId: string;
+  method: PaymentMethod;
+  amountCents: number;
+  reference: string | null;
+}
+
+export interface SaleReturn {
+  id: string;
+  saleId: string;
+  shiftId: string;
+  userId: string;
+  reason: string;
+  subtotalCents: number;
+  taxIvaCents: number;
+  taxIepsCents: number;
+  discountCents: number;
+  totalCents: number;
+  createdAt: Date;
+  items: SaleReturnItem[];
+  payments: SaleReturnPayment[];
+  syncStatus: SyncStatus;
 }
 
 export interface InventoryMovement {

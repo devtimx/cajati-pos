@@ -39,6 +39,7 @@ const NON_CASH_METHODS = PAYMENT_METHODS.filter(
 interface PaymentModalProps {
   totalCents: number;
   discountCents: number;
+  globalDiscountCents: number;
   shiftId: string;
   onClose: () => void;
 }
@@ -75,6 +76,7 @@ function MethodButton({
 export function PaymentModal({
   totalCents,
   discountCents,
+  globalDiscountCents,
   shiftId,
   onClose,
 }: PaymentModalProps) {
@@ -96,7 +98,7 @@ export function PaymentModal({
   const [authorizerPin, setAuthorizerPin] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const hasManualDiscount = discountCents > 0;
+  const hasDiscount = discountCents > 0;
 
   useEffect(() => {
     let active = true;
@@ -158,7 +160,7 @@ export function PaymentModal({
     (selectedCustomer !== null &&
       selectedCustomer.currentDebtCents + creditCents <= selectedCustomer.creditLimitCents);
   const discountAuthorizationValid =
-    !hasManualDiscount ||
+    !hasDiscount ||
     (authorizerUserId.length > 0 && /^\d{4,6}$/.test(authorizerPin));
   const canSubmit =
     splitIsValid &&
@@ -250,9 +252,10 @@ export function PaymentModal({
           quantity: entry.quantity,
           discountCents: entry.discountCents,
         })),
+        globalDiscountCents,
         payments: buildPayments(),
         cashTenderedCents: cashAppliedCents > 0 ? (cashReceivedCents ?? 0) : 0,
-        ...(hasManualDiscount
+        ...(hasDiscount
           ? {
               authorizerUserId,
               authorizerPin,
@@ -310,14 +313,18 @@ export function PaymentModal({
 
         <div className="grid flex-1 gap-5 px-5 py-5 sm:px-6 lg:grid-cols-[1.15fr_0.85fr]">
           <div className="min-w-0">
-            {hasManualDiscount && (
+            {hasDiscount && (
               <div className="mb-5 rounded-2xl border border-warning/30 bg-warning/5 p-4">
                 <div className="flex items-start gap-2">
                   <Percent size={16} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
                   <div>
-                    <p className="text-xs font-bold text-ink">Descuento manual</p>
+                    <p className="text-xs font-bold text-ink">Descuento aplicado</p>
                     <p className="mt-0.5 text-[11px] text-muted">
-                      Total descontado: <span className="tabular font-bold text-warning">{formatCents(discountCents)}</span>. Requiere autorización de un supervisor o administrador activo.
+                      Total descontado: <span className="tabular font-bold text-warning">{formatCents(discountCents)}</span>
+                      {globalDiscountCents > 0
+                        ? ` (incluye descuento global de ${formatCents(globalDiscountCents)})`
+                        : ''}
+                      . Requiere autorización de un supervisor o administrador activo.
                     </p>
                   </div>
                 </div>

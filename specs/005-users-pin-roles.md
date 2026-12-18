@@ -6,6 +6,9 @@
 - **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de cierre de riesgos: sesión de UI sanitizada (`SessionUser` sin `pinHash`) y refrescada tras restaurar respaldo; `ListCustomerPayments` exige actor activo y `CompleteSale` rechaza crédito a cliente inactivo; respaldo SQLite verificado también en web OPFS y demo validado con Zod completo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de smoke real: verificado en navegador Chromium con SQLite Wasm y OPFS que la sesión sanitizada se mantiene tras recargar y que, tras restaurar respaldo, se relee el actor y se recalcula el turno activo; suite 148 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-16 — nota de revisión autorizada: descuentos manuales por línea expuestos en la UI de cobro (`CartPanel` captura y limita el descuento; `PaymentModal` exige supervisor/administrador activo y PIN 4–6 dígitos); respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1; smoke E2E web OPFS automatizado (`npm run test:e2e`); suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de validación: alta de supervisor, venta con descuento autorizado por PIN (incluido rechazo de PIN incorrecto) y sesión restaurada validadas en la app Tauri de escritorio vía WebView2 CDP; guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-17 — nota de revisión autorizada: descuentos manuales y globales del ticket (atajos 5/10/15/20 % o importe) con autorización `ADMIN`/`SUPERVISOR` por PIN en `CompleteSale`, y cancelación total `CancelSale` con motivo y PIN de supervisor/administrador; instaladores MSI/NSIS, smoke Tauri y CI; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Módulo:** `users` / seguridad transversal (Usuarios, Roles y Seguridad Local).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 5 (RF-05.1, RF-05.2) y §7 (seguridad local).
 - **Depende de:** todos los módulos; provee identidad, roles, hash de PIN y autorización de
@@ -53,11 +56,15 @@ de los casos de uso y los intentos fallidos se limitan mediante bloqueo temporal
   clave derivada de 256 bits; verificación en tiempo constante.
 - Autorización de supervisor/administrador con PIN para acciones sensibles:
   - Retiros (`WITHDRAWAL`) y gastos (`EXPENSE`) en `RegisterCashMovement`.
-  - Descuentos manuales por línea en `CompleteSale` (nivel núcleo; no expuesto en la UI de cobro).
+  - Descuentos manuales por línea y descuento global del ticket (atajos 5/10/15/20 % o importe)
+    en `CompleteSale`, expuestos en `CartPanel`/`PaymentModal` con selector de autorizador activo
+    y PIN de 4–6 dígitos (actualización 2026-12-17).
+  - Cancelación total de ventas del turno abierto propio (`CancelSale`) con motivo y PIN de
+    supervisor/administrador (actualización 2026-12-17).
 - Auditoría de accesos, autorizaciones y gestión de usuarios:
   `USER_LOGIN`, `USER_LOGIN_FAILED`, `AUTHORIZATION_GRANTED`, `AUTHORIZATION_FAILED`,
-  `USER_CREATE`, `USER_UPDATE`, `USER_PIN_RESET` y, en ventas con descuento manual,
-  `SALE_DISCOUNT_AUTHORIZED`.
+  `USER_CREATE`, `USER_UPDATE`, `USER_PIN_RESET`, `SALE_DISCOUNT_AUTHORIZED` en ventas con
+  descuento manual o global y `SALE_CANCELLED` en cancelaciones totales.
 - Pantalla de inicio con selección de usuario activo y teclado numérico; cierre de sesión con
   limpieza de carrito, resumen de turno y navegación; página **Usuarios** solo para `ADMIN` y
   modal de autorización con selección de supervisor/administrador y PIN en movimientos de caja.
@@ -71,9 +78,12 @@ de los casos de uso y los intentos fallidos se limitan mediante bloqueo temporal
   política de complejidad más allá de 4–6 dígitos (se permiten PIN predecibles como `1234`).
 - Bloqueo por inactividad, cierre automático de sesión, sesiones concurrentes controladas o
   revocación en tiempo real de la UI.
-- Cancelación/anulación de ventas o ítems (no existe caso de uso de cancelación).
-- Descuentos manuales desde la UI de cobro: `PaymentModal` envía `discountCents: 0`; el caso de uso
-  `CompleteSale` sí soporta descuentos con autorización.
+- Devoluciones parciales por ítem, cancelación de ventas de turnos cerrados o ajenos y edición de
+  ventas canceladas. La cancelación total (`CancelSale`) solo aplica a ventas `COMPLETED` del turno
+  abierto propio, con motivo y PIN de supervisor/administrador (actualización 2026-12-17).
+- Descuentos configurables por porcentaje libre, promociones automáticas o reglas por cliente: el
+  descuento manual por línea y el descuento global del ticket (atajos 5/10/15/20 % o importe) ya
+  están expuestos con autorización de supervisor/administrador (actualización 2026-12-17).
 - Autenticación remota, tokens de refresco, OAuth, LDAP, recuperación de PIN por correo o
   autoservicio de alta inicial (los usuarios demo vienen en el seed).
 - Impresión o exportación de la matriz de permisos; bitácora de auditoría visible en UI.
@@ -222,7 +232,9 @@ base.
 | `AuthenticateUser` | Cualquier usuario activo | PIN + bloqueo temporal |
 | `CreateUser` / `UpdateUser` / `ResetUserPin` | `ADMIN` | Invariantes de unicidad, autodesactivación y último admin |
 | `AuthorizeSupervisor` | `ADMIN`, `SUPERVISOR` | PIN + bloqueo temporal del autorizador |
-| `CompleteSale` | Cualquier rol activo | Turno `OPEN` propio del `userId`; autorización de supervisor solo si hay descuento manual |
+| `CompleteSale` | Cualquier rol activo | Turno `OPEN` propio del `userId`; autorización de supervisor si hay descuento manual o global |
+| `CancelSale` | Cualquier rol activo | Turno `OPEN` propio; venta `COMPLETED` del mismo turno y motivo; autorización de supervisor/administrador por PIN |
+| `ListShiftSales` | Cualquier rol activo | Propiedad del turno (abierto o cerrado) |
 | `OpenShift`, `CloseShift`, `GetShiftSummary` | Cualquier rol activo | Propiedad del turno |
 | `RegisterCashMovement` | Cualquier rol activo | Turno `OPEN` propio; `WITHDRAWAL`/`EXPENSE` exigen autorización de supervisor/administrador; `DEPOSIT` no |
 | Escritura de productos/Kardex/CSV | `ADMIN` | Ver `specs/003-inventory.md` |
@@ -281,11 +293,19 @@ sesión de UI no es fuente de verdad de permisos.
      `authorizerPin` (`PERMISSION_DENIED` si faltan) y llama a `AuthorizeSupervisor` **antes** de
      la transacción del movimiento; el movimiento audita `authorizerUserId`. `DEPOSIT` no requiere
      autorización. Los gastos siguen exigiendo `notes` (`CASH_MOVEMENT_NOTES_REQUIRED`).
-   - `CompleteSale`: si alguna línea tiene `discountCents > 0`, exige `authorizerUserId` y
-     `authorizerPin` y autoriza antes de la transacción de venta; al confirmar la venta audita
-     `SALE_DISCOUNT_AUTHORIZED` con `userId = cajero`, `authorizerUserId = autorizador` y
-     `discountCents`; si la venta falla después, el descuento no se registra pero los intentos
-     fallidos de PIN ya persistieron.
+   - `CompleteSale`: si alguna línea tiene `discountCents > 0` o `globalDiscountCents > 0`, exige
+     `authorizerUserId` y `authorizerPin` y autoriza antes de la transacción de venta; al confirmar
+     la venta audita `SALE_DISCOUNT_AUTHORIZED` con `userId = cajero`,
+     `authorizerUserId = autorizador`, `discountCents`, `manualDiscountCents` y
+     `globalDiscountCents`; si la venta falla después, el descuento no se registra pero los
+     intentos fallidos de PIN ya persistieron. En la UI, `CartPanel` captura el descuento por línea
+     y los atajos/importe de descuento global, y `PaymentModal` exige seleccionar un autorizador
+     activo e ingresar su PIN antes de habilitar el cobro; el caso de uso revalida y audita.
+   - `CancelSale`: exige motivo (3–300 caracteres) y `authorizerUserId`/`authorizerPin`; llama a
+     `AuthorizeSupervisor` antes de la transacción de cancelación para que los intentos fallidos
+     persistan; al cancelar audita `SALE_CANCELLED` con `authorizerUserId` y el detalle de
+     stock/deuda/efectivo. En la UI, **Turnos → Ventas del turno** solicita el motivo y la
+     autorización por PIN.
 
 ### 5.5 Reglas de UI
 
@@ -308,6 +328,14 @@ sesión de UI no es fuente de verdad de permisos.
 - `CashMovementModal` para `WITHDRAWAL`/`EXPENSE` carga usuarios activos `ADMIN`/`SUPERVISOR`,
   exige selección y PIN de 4–6 dígitos para habilitar el envío, y muestra errores de autorización o
   bloqueo del caso de uso.
+- `CartPanel` permite capturar o quitar un descuento manual por línea y un descuento global por
+  porcentaje predefinido (5 %, 10 %, 15 %, 20 %) o importe, validados contra el bruto disponible y
+  reflejados en el resumen. `PaymentModal`, cuando hay descuento, carga `ListLoginUsers` filtrado a
+  `ADMIN`/`SUPERVISOR`, exige selección y PIN de 4–6 dígitos para habilitar el cobro, muestra el
+  total ya descontado y presenta el error seguro del caso de uso si la autorización falla.
+- `ShiftSalesModal` (desde **Turnos → Ventas del turno**) lista las ventas del turno con estado,
+  total y motivo; para cancelar una venta completada exige motivo y supervisor/administrador
+  activo con PIN, y muestra el error seguro si la autorización, venta o efectivo no son válidos.
 
 ---
 
@@ -343,8 +371,10 @@ sesión de UI no es fuente de verdad de permisos.
    con supervisores/administradores activos y campo PIN.
 2. Al confirmar, `RegisterCashMovement` valida notas (gasto), autorización y luego propiedad del
    turno y efectivo disponible; un fallo de PIN no crea el movimiento, pero sí cuenta el intento.
-3. En el núcleo, un descuento manual en `CompleteSale` sigue el mismo patrón; la UI de cobro aún
-   no captura descuentos ni PIN de autorización.
+3. En la UI de cobro, `CartPanel` captura el descuento manual por línea (limitado al bruto de la
+   línea) y `PaymentModal` exige seleccionar un supervisor/administrador activo e ingresar su PIN
+   de 4–6 dígitos cuando el ticket tiene descuento; `CompleteSale` revalida la autorización, la
+   audita y no completa la venta si el PIN es incorrecto.
 
 ---
 
@@ -567,16 +597,23 @@ con `ZodError` antes de abrir la unidad de trabajo.
   - Autorización de supervisor/administrador, rechazo a cajero, persistencia de intentos fallidos
     con bloqueo y rechazo de supervisor inactivo.
 - Pruebas de autorización en `src/core/use-cases/checkout/complete-sale.test.ts` (descuento
-  manual: rechazo sin autorización, rechazo con cajero, persistencia de intentos fallidos y venta
-  autorizada con auditoría) y en `src/core/use-cases/shifts/shifts.test.ts` (retiros/gastos con
-  PIN de supervisor y depósitos sin autorización).
-- Suite completa (actualización 2026-12-16): **148 pruebas en verde** en 20 archivos
-  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit` y `npm run build`
-  limpios.
+  manual y global: rechazo sin autorización, rechazo con cajero, persistencia de intentos fallidos
+  y venta autorizada con auditoría), `src/core/use-cases/checkout/cancel-sale.test.ts`
+  (cancelación con PIN, rechazo y persistencia de intentos fallidos) y en
+  `src/core/use-cases/shifts/shifts.test.ts` (retiros/gastos con PIN de supervisor y depósitos sin
+  autorización).
+- Suite completa (actualización 2026-12-17): **180 pruebas en verde** en 21 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit`, `npm run build`, build
+  Tauri debug/release, instaladores MSI/NSIS y smoke web/Tauri limpios.
 - `src/ui/store/session-store.test.ts` (3 pruebas): `toSessionUser` elimina `pinHash` y campos de
   bloqueo, `setUser` sanitiza aunque reciba campos extra y `signOut`/`setUser` limpian el turno;
-  ampliaciones en `customers.test.ts` para autorización de historial y `complete-sale.test.ts`
-  para crédito con cliente inactivo.
+  `src/ui/store/pos-store.test.ts` cubre descuentos manuales/globales con clamp y reparto;
+  ampliaciones en `customers.test.ts` para autorización de historial y `complete-sale.test.ts` para
+  crédito con cliente inactivo.
+- Smoke E2E web OPFS automatizado (`npm run test:e2e`, `scripts/e2e-smoke.mjs`) y smoke Tauri de
+  escritorio (`scripts/tauri-smoke.mjs`): creación de supervisor, venta con descuento manual,
+  rechazo de PIN incorrecto de supervisor, cobro exitoso con PIN correcto, venta con descuento
+  global predefinido (10 %) y cancelación total con PIN de supervisor.
 
 ---
 
@@ -602,11 +639,14 @@ con `ZodError` antes de abrir la unidad de trabajo.
 5. **Directorio de usuarios visible antes de autenticar.** `ListLoginUsers` expone nombres y roles
    de usuarios activos; es intencional para el login local, pero debe considerarse en despliegues
    compartidos.
-6. **Descuentos manuales no expuestos en UI.** El núcleo autoriza descuentos por línea, pero
-   `PaymentModal` envía `discountCents: 0`; no hay captura de descuento ni de PIN en la pantalla de
-   cobro.
-7. **Cancelación de ventas no implementada.** No existe caso de uso de cancelación/anulación, por
-   lo que el permiso de Supervisor para cancelar ventas/ítems del SDD no está cubierto.
+6. **Descuentos expuestos en UI (actualizado 2026-12-17).** `CartPanel` captura descuentos
+   manuales por línea y un descuento global con atajos predefinidos de 5/10/15/20 % o importe,
+   limitados al bruto disponible; `PaymentModal` exige supervisor o administrador activo y PIN de
+   4–6 dígitos; `CompleteSale` revalida y audita. Un cajero no puede autorizar descuentos por sí
+   mismo.
+7. **Cancelación total de ventas (actualizado 2026-12-17).** `CancelSale` permite cancelar ventas
+   `COMPLETED` únicamente del turno abierto propio, con motivo y PIN de supervisor/administrador;
+   no hay cancelación de ventas de turnos cerrados/ajenos ni devoluciones parciales por ítem.
 8. **Atomicidad SQLite nativa verificada para PIN y bloqueos.** Los adaptadores Drizzle usan la
    sesión transaccional nativa de `specs/001-pos-checkout.md`, verificada 2026-12-16 con `cargo
    test --lib` (14 pruebas), build Tauri debug y arranque del ejecutable con base nueva íntegra.

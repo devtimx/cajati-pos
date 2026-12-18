@@ -2,6 +2,7 @@ import {
   KeyRound,
   LoaderCircle,
   Lock,
+  LockKeyhole,
   Pencil,
   Plus,
   RefreshCw,
@@ -42,6 +43,19 @@ interface UserFormState {
   role: UserRole;
   active: boolean;
   pin: string;
+  password: string;
+  passwordConfirm: string;
+}
+
+const PASSWORD_HINT = 'Mínimo 8 caracteres, con al menos una letra y un número.';
+
+function isValidPassword(value: string): boolean {
+  return (
+    value.length >= 8 &&
+    value.length <= 128 &&
+    /[A-Za-z]/.test(value) &&
+    /\d/.test(value)
+  );
 }
 
 function errorMessage(caught: unknown, fallback: string): string {
@@ -65,6 +79,11 @@ export function UsersPage({ user }: UsersPageProps) {
   const [pinConfirm, setPinConfirm] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [passwordTarget, setPasswordTarget] = useState<User | null>(null);
+  const [passwordValue, setPasswordValue] = useState('');
+  const [passwordConfirm, setPasswordConfirm] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [resettingPassword, setResettingPassword] = useState(false);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -98,12 +117,28 @@ export function UsersPage({ user }: UsersPageProps) {
   const activeAdmins = users.filter((item) => item.active && item.role === 'ADMIN').length;
 
   const openCreate = () => {
-    setForm({ id: null, name: '', role: 'CASHIER', active: true, pin: '' });
+    setForm({
+      id: null,
+      name: '',
+      role: 'CASHIER',
+      active: true,
+      pin: '',
+      password: '',
+      passwordConfirm: '',
+    });
     setFormError(null);
   };
 
   const openEdit = (target: User) => {
-    setForm({ id: target.id, name: target.name, role: target.role, active: target.active, pin: '' });
+    setForm({
+      id: target.id,
+      name: target.name,
+      role: target.role,
+      active: target.active,
+      pin: '',
+      password: '',
+      passwordConfirm: '',
+    });
     setFormError(null);
   };
 
@@ -118,6 +153,17 @@ export function UsersPage({ user }: UsersPageProps) {
     if (!form.id && !/^\d{4,6}$/.test(form.pin)) {
       setFormError('El PIN debe tener entre 4 y 6 dígitos numéricos.');
       return;
+    }
+    const passwordRequested = form.password.length > 0 || form.passwordConfirm.length > 0;
+    if (!form.id && passwordRequested) {
+      if (!isValidPassword(form.password)) {
+        setFormError(PASSWORD_HINT);
+        return;
+      }
+      if (form.password !== form.passwordConfirm) {
+        setFormError('Las contraseñas no coinciden.');
+        return;
+      }
     }
 
     setSaving(true);
@@ -137,6 +183,7 @@ export function UsersPage({ user }: UsersPageProps) {
           name: form.name.trim(),
           role: form.role,
           pin: form.pin,
+          ...(passwordRequested ? { password: form.password } : {}),
         });
       }
       setForm(null);
@@ -215,6 +262,42 @@ export function UsersPage({ user }: UsersPageProps) {
       setPinError(errorMessage(caught, 'No se pudo restablecer el PIN.'));
     } finally {
       setResetting(false);
+    }
+  };
+
+  const openResetPassword = (target: User) => {
+    setPasswordTarget(target);
+    setPasswordValue('');
+    setPasswordConfirm('');
+    setPasswordError(null);
+  };
+
+  const submitResetPassword = async () => {
+    if (!passwordTarget || resettingPassword) {
+      return;
+    }
+    if (!isValidPassword(passwordValue)) {
+      setPasswordError(PASSWORD_HINT);
+      return;
+    }
+    if (passwordValue !== passwordConfirm) {
+      setPasswordError('Las contraseñas no coinciden.');
+      return;
+    }
+    setResettingPassword(true);
+    setPasswordError(null);
+    try {
+      await appContainer.resetUserPassword.execute({
+        actorUserId: user.id,
+        userId: passwordTarget.id,
+        password: passwordValue,
+      });
+      setPasswordTarget(null);
+      await reload();
+    } catch (caught) {
+      setPasswordError(errorMessage(caught, 'No se pudo restablecer la contraseña.'));
+    } finally {
+      setResettingPassword(false);
     }
   };
 
@@ -369,6 +452,14 @@ export function UsersPage({ user }: UsersPageProps) {
                           </button>
                           <button
                             type="button"
+                            onClick={() => openResetPassword(item)}
+                            title="Restablecer contraseña"
+                            className="rounded-lg p-1.5 text-muted hover:bg-panel-soft hover:text-ink"
+                          >
+                            <LockKeyhole size={15} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openEdit(item)}
                             title="Editar"
                             className="rounded-lg p-1.5 text-muted hover:bg-panel-soft hover:text-ink"
@@ -483,20 +574,64 @@ export function UsersPage({ user }: UsersPageProps) {
                 )}
               </label>
             ) : (
-              <label className="block">
-                <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
-                  PIN inicial (4-6 dígitos)
-                </span>
-                <input
-                  value={form.pin}
-                  onChange={(event) =>
-                    setForm({ ...form, pin: event.target.value.replace(/\D/g, '').slice(0, 6) })
-                  }
-                  inputMode="numeric"
-                  autoComplete="new-password"
-                  className="tabular mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm tracking-[0.3em] text-ink outline-none focus:border-accent/70"
-                />
-              </label>
+              <>
+                <label className="block">
+                  <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                    PIN inicial (4-6 dígitos)
+                  </span>
+                  <input
+                    value={form.pin}
+                    onChange={(event) =>
+                      setForm({ ...form, pin: event.target.value.replace(/\D/g, '').slice(0, 6) })
+                    }
+                    inputMode="numeric"
+                    autoComplete="new-password"
+                    className="tabular mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm tracking-[0.3em] text-ink outline-none focus:border-accent/70"
+                  />
+                </label>
+                <div className="rounded-2xl border border-line bg-panel-soft/40 p-3">
+                  <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                    Contraseña (opcional)
+                  </p>
+                  <p className="mt-1 text-[10px] leading-4 text-subtle">
+                    Permite iniciar sesión sin PIN. {PASSWORD_HINT}
+                  </p>
+                  <div className="mt-3 space-y-2">
+                    <label className="block">
+                      <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                        Contraseña
+                      </span>
+                      <input
+                        type="password"
+                        value={form.password}
+                        maxLength={128}
+                        autoComplete="new-password"
+                        onChange={(event) => {
+                          setForm({ ...form, password: event.target.value });
+                          setFormError(null);
+                        }}
+                        className="mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                        Confirmar contraseña
+                      </span>
+                      <input
+                        type="password"
+                        value={form.passwordConfirm}
+                        maxLength={128}
+                        autoComplete="new-password"
+                        onChange={(event) => {
+                          setForm({ ...form, passwordConfirm: event.target.value });
+                          setFormError(null);
+                        }}
+                        className="mt-1 h-10 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </>
             )}
 
             {formError && (
@@ -586,6 +721,73 @@ export function UsersPage({ user }: UsersPageProps) {
             >
               {resetting && <LoaderCircle size={15} className="animate-spin" aria-hidden="true" />}
               Actualizar PIN
+            </button>
+          </div>
+        </ModalShell>
+      )}
+
+      {passwordTarget && (
+        <ModalShell
+          eyebrow="Seguridad"
+          title={`Restablecer contraseña de ${passwordTarget.name}`}
+          onClose={() => setPasswordTarget(null)}
+        >
+          <div className="space-y-3">
+            <p className="rounded-xl border border-line bg-panel-soft/40 px-3 py-2 text-[11px] text-muted">
+              La nueva contraseña reemplaza a la anterior y limpia cualquier bloqueo por intentos
+              fallidos. {PASSWORD_HINT}
+            </p>
+            <label className="block">
+              <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                Nueva contraseña
+              </span>
+              <input
+                type="password"
+                value={passwordValue}
+                onChange={(event) => {
+                  setPasswordValue(event.target.value);
+                  setPasswordError(null);
+                }}
+                maxLength={128}
+                autoComplete="new-password"
+                autoFocus
+                className="mt-1 h-11 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-muted">
+                Confirmar contraseña
+              </span>
+              <input
+                type="password"
+                value={passwordConfirm}
+                onChange={(event) => {
+                  setPasswordConfirm(event.target.value);
+                  setPasswordError(null);
+                }}
+                maxLength={128}
+                autoComplete="new-password"
+                className="mt-1 h-11 w-full rounded-xl border border-line bg-canvas px-3 text-sm text-ink outline-none focus:border-accent/70"
+              />
+            </label>
+            {passwordError && (
+              <p
+                role="alert"
+                className="rounded-xl border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger"
+              >
+                {passwordError}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => void submitResetPassword()}
+              disabled={resettingPassword}
+              className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-accent text-xs font-bold text-canvas hover:bg-[#34d36f] disabled:opacity-50"
+            >
+              {resettingPassword && (
+                <LoaderCircle size={15} className="animate-spin" aria-hidden="true" />
+              )}
+              Actualizar contraseña
             </button>
           </div>
         </ModalShell>

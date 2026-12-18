@@ -4,16 +4,24 @@ import type { InMemoryDatabase } from '../repositories/in-memory/in-memory-datab
 import {
   assertBackupPassphrase,
   decryptBackupPayload,
-  encryptBackupPayload,
+  decryptBackupPayloadV3,
+  encryptBackupPayloadV3,
   parseEncryptedBackupPayload,
+  parseEncryptedBackupPayloadV3,
   type BackupEncryptionContext,
-  type EncryptedBackupPayload,
+  type EncryptedBackupPayloadV3,
 } from './backup-crypto';
+import {
+  backupSignatureFileNameFor,
+  createBackupSignatureV2,
+  verifyBackupSignature,
+} from './backup-signature';
 import { inMemoryStateSchema, type InMemoryStateSnapshot } from './in-memory-state-schema';
 
 const FORMAT = 'cajati-pos-backup';
 const LEGACY_VERSION = 1;
 const ENCRYPTED_VERSION = 2;
+const RECOVERY_VERSION = 3;
 
 const DATE_KEYS = new Set([
   'createdAt',
@@ -34,11 +42,11 @@ interface LegacyBackupEnvelope {
   state: unknown;
 }
 
-interface EncryptedBackupEnvelope {
+interface RecoveryBackupEnvelope {
   format: string;
-  version: 2;
+  version: typeof RECOVERY_VERSION;
   exportedAt: string;
-  encrypted: EncryptedBackupPayload;
+  encrypted: EncryptedBackupPayloadV3;
 }
 
 function revive(_key: string, value: unknown): unknown {
@@ -94,7 +102,7 @@ export class InMemoryBackupService implements BackupService {
   ) {}
 
   describe(): string {
-    return 'Respaldo cifrado del estado en memoria (demostración web).';
+    return 'Respaldo cifrado del estado en memoria con recuperación (demostración web).';
   }
 
   async create(passphrase: string): Promise<BackupFile> {
@@ -102,21 +110,29 @@ export class InMemoryBackupService implements BackupService {
     const exportedAt = this.now();
     const exportedAtIso = exportedAt.toISOString();
     const plaintext = encoder.encode(JSON.stringify(this.database.state));
-    const encrypted = await encryptBackupPayload(
+    const { encrypted, recoveryCode } = await encryptBackupPayloadV3(
       plaintext,
       passphrase,
       memoryEncryptionContext(exportedAtIso),
     );
-    const envelope: EncryptedBackupEnvelope = {
+    const envelope: RecoveryBackupEnvelope = {
       format: FORMAT,
-      version: ENCRYPTED_VERSION,
+      version: RECOVERY_VERSION,
       exportedAt: exportedAtIso,
       encrypted,
     };
+    const fileName = `cajati-pos-${exportedAtIso.slice(0, 19).replace(/[:T]/g, '-')}.json`;
+    const content = JSON.stringify(envelope, null, 2);
     return {
-      fileName: `cajati-pos-${exportedAtIso.slice(0, 19).replace(/[:T]/g, '-')}.json`,
+      fileName,
       mimeType: 'application/json',
-      content: JSON.stringify(envelope, null, 2),
+      content,
+      recoveryCode,
+      signature: {
+        fileName: backupSignatureFileNameFor(fileName),
+        mimeType: 'application/json',
+        content: await createBackupSignatureV2(content, exportedAt),
+      },
     };
   }
 
@@ -124,7 +140,12 @@ export class InMemoryBackupService implements BackupService {
     fileName: string,
     content: string,
     passphrase?: string,
+    signatureContent?: string,
+    recoveryCode?: string,
   ): Promise<BackupRestoreResult> {
+    if (signatureContent !== undefined) {
+      await verifyBackupSignature(content, signatureContent, passphrase);
+    }
     const parsed = parseBackupEnvelope(content, fileName);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new AppError('INVALID_BACKUP', 'El archivo no es un respaldo de CajaTi POS.', {
@@ -161,6 +182,40 @@ export class InMemoryBackupService implements BackupService {
         plaintext = await decryptBackupPayload(
           encrypted,
           passphrase,
+          memoryEncryptionContext(exportedAt),
+        );
+      } catch (caught) {
+        if (caught instanceof AppError) {
+          throw caught;
+        }
+        throw new AppError('INVALID_BACKUP_PASSPHRASE', 'No fue posible descifrar el respaldo.', {
+          fileName,
+        });
+      }
+      try {
+        rawState = JSON.parse(decoder.decode(plaintext), revive);
+      } catch {
+        throw new AppError('INVALID_BACKUP', 'El contenido del respaldo está dañado.', {
+          fileName,
+        });
+      }
+    } else if (envelope.version === RECOVERY_VERSION) {
+      const exportedAt =
+        typeof envelope.exportedAt === 'string' && envelope.exportedAt.length <= 64
+          ? envelope.exportedAt
+          : null;
+      const encrypted = parseEncryptedBackupPayloadV3(envelope.encrypted);
+      if (!exportedAt || Number.isNaN(new Date(exportedAt).getTime()) || !encrypted) {
+        throw new AppError('INVALID_BACKUP', 'El archivo no es un respaldo de CajaTi POS.', {
+          fileName,
+        });
+      }
+      let plaintext: Uint8Array;
+      try {
+        plaintext = await decryptBackupPayloadV3(
+          encrypted,
+          passphrase,
+          recoveryCode,
           memoryEncryptionContext(exportedAt),
         );
       } catch (caught) {

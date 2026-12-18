@@ -1,4 +1,4 @@
-import type { Product, Sale } from '../domain/entities';
+import type { Product, Sale, SaleReturn } from '../domain/entities';
 
 export interface SaleCompletedEvent {
   type: 'sale.completed';
@@ -9,7 +9,24 @@ export interface SaleCompletedEvent {
   };
 }
 
-export type DomainEvent = SaleCompletedEvent;
+export interface SaleCancelledEvent {
+  type: 'sale.cancelled';
+  occurredAt: Date;
+  payload: {
+    sale: Sale;
+  };
+}
+
+export interface SaleReturnedEvent {
+  type: 'sale.returned';
+  occurredAt: Date;
+  payload: {
+    sale: Sale;
+    saleReturn: SaleReturn;
+  };
+}
+
+export type DomainEvent = SaleCompletedEvent | SaleCancelledEvent | SaleReturnedEvent;
 
 export type DomainEventHandler<TEvent extends DomainEvent = DomainEvent> = (event: TEvent) => void;
 

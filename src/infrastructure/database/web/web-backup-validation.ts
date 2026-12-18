@@ -14,6 +14,9 @@ export const REQUIRED_APP_TABLES = [
   'products',
   'sale_items',
   'sale_payments',
+  'sale_return_items',
+  'sale_return_payments',
+  'sale_returns',
   'sales',
   'users',
 ] as const;
