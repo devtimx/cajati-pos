@@ -1,6 +1,6 @@
-# AGENTS.md — CajaTi POS (by DevTiMx)
+# AGENTS.md — CajaTi POS
 
-Engineering rules and execution standards for AI coding agents working on **CajaTi POS** (`devtimx/cajati-pos`).
+Engineering rules and execution standards for AI coding agents working on **CajaTi POS** (`cajati-pos`).
 **Baseline Stack:** React 19 + TypeScript + Tauri v2 + Drizzle ORM + SQLite (Local-First, Desktop/Mobile/Web), designed for hexagonal extensibility toward future remote backends.
 
 ---

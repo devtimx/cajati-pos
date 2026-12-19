@@ -2,7 +2,7 @@
 
 > Documentación técnica detallada. Para la vista general del proyecto, consulta [README.md](README.md).
 
-Punto de venta **local-first** para comercio minorista en México, hecho por **DevTiMx**.
+Punto de venta **local-first** para comercio minorista en México.
 Construido con React 19, TypeScript, Tauri v2, Drizzle ORM y SQLite bajo arquitectura hexagonal.
 
 > **Estado:** MVP v0.2 cerrado — módulos 1 a 6 funcionales y specs `001`–`006` cerradas y
@@ -784,7 +784,7 @@ tiendas de aplicaciones.
 - Obtener y custodiar certificados/claves propias, firmar los artefactos, cumplir los requisitos
   de plataformas y tiendas, y cualquier certificación legal, fiscal, de seguridad o de
   accesibilidad aplicable es responsabilidad exclusiva de quien use, empaquete o distribuya el
-  proyecto. DevTiMx y los contribuidores no emiten ni gestionan esas firmas o certificaciones.
+  proyecto. Los autores y contribuidores no emiten ni gestionan esas firmas o certificaciones.
 - La firma `.sig` Ed25519 de los archivos de respaldo es una función interna del producto para
   verificar integridad/autenticación de respaldos; no es una firma de código ni una certificación
   del software.
