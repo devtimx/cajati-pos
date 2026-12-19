@@ -1,6 +1,6 @@
 # 004 — Clientes y fiado / crédito local
 
-- **Estado:** Implementado (MVP v0.2), pendiente de aprobación formal.
+- **Estado:** Cerrado (MVP v0.2) — implementado y aprobado.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
 - **Revisión:** 2026-12-16 — nota de estado: persistencia SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
@@ -9,17 +9,22 @@
 - **Revisión:** 2026-12-16 — nota de revisión autorizada: respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1 en Tauri, web OPFS y demo; descuentos manuales por línea con PIN en la UI de cobro; smoke E2E web OPFS automatizado (`npm run test:e2e`); suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-17 — nota de validación: flujo general de la app Tauri de escritorio validado vía WebView2 CDP (incluida persistencia y respaldo/restauración cifrada); guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-17 — nota de revisión autorizada: la cancelación total de una venta (`CancelSale`) revierte la deuda de la porción `CREDIT` con reducción con piso 0 dentro de la misma transacción y audita `SALE_CANCELLED`; instaladores MSI/NSIS, smoke Tauri y CI; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-18 — nota de revisión autorizada (deuda técnica MVP): reactivación de clientes inactivos (`ReactivateCustomer`, `ADMIN`/`SUPERVISOR`, auditoría `CUSTOMER_REACTIVATE`, botón `Reactivar`); comprobante imprimible de abono (`PaymentReceiptModal`, no fiscal, con leyenda "Documento informativo del abono; no es un comprobante fiscal."); devoluciones parciales reducen la deuda por la porción `CREDIT` prorrateada con piso 0; suite 214 pruebas/23 archivos y 14 Rust; se conservan CA-01 a CA-11 y se agregan CA-12 y CA-13.
+- **Revisión:** 2026-12-19 — nota de alcance: la firma de código con CA, las certificaciones y el empaquetado/firma de distribución (MSI/NSIS, APK/AAB Android de release, tiendas) no son pendientes del proyecto y son responsabilidad de quien use o distribuya el proyecto; los instaladores locales se generan sin firma; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-19 — nota de cierre formal (autorizada por el propietario del proyecto): spec cerrada y aprobada sobre el MVP v0.2; CI (`.github/workflows/ci.yml`) queda como opcional y no bloqueante, con su ejecución en GitHub Actions dada por cerrada; las fases futuras (CFDI 4.0, sincronización remota, ESC/POS nativo, terminales de pago, impuestos configurables, etc.) quedan pendientes de decisión futura y no son deuda activa; criterios de aceptación sin cambios.
 - **Módulo:** `customers` (Clientes y Fiado / Créditos Locales).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 4 (RF-04.1, RF-04.2).
-- **Depende de:** Módulo 1 (venta a crédito actualiza deuda), Módulo 3 (abonos en efectivo se
-  concilian con el turno), Módulo 5 (roles).
+- **Depende de:** Módulo 1 (venta a crédito actualiza deuda, devoluciones parciales), Módulo 3
+  (abonos en efectivo se concilian con el turno), Módulo 5 (roles).
 - **Implementación:**
-  - Dominio y casos de uso: `src/core/domain/entities.ts`,
-    `src/core/validators/customers.ts`, `src/core/use-cases/customers/*`,
-    `src/core/use-cases/checkout/complete-sale.ts` (crédito y deuda).
+  - Dominio y casos de uso: `src/core/domain/entities.ts`, `src/core/domain/returns.ts`,
+    `src/core/validators/customers.ts`, `src/core/use-cases/customers/*` (incluido
+    `reactivate-customer.ts`), `src/core/use-cases/checkout/complete-sale.ts` (crédito y deuda),
+    `src/core/use-cases/checkout/{return-sale,cancel-sale}.ts` (reversión de deuda).
   - Puertos y adaptadores: `src/core/ports/repositories.ts`,
     `src/infrastructure/repositories/in-memory/*`, `src/infrastructure/repositories/drizzle/*`.
   - UI: `src/ui/modules/customers/CustomersPage.tsx`,
+    `src/ui/components/PaymentReceiptModal.tsx` (comprobante de abono),
     `src/ui/components/PaymentModal.tsx` (selección de cliente para venta a crédito),
     `src/ui/composition-root.ts`.
 
@@ -36,31 +41,34 @@ turno.
 
 ### Incluido
 
-- Alta, edición y baja lógica de clientes (`active = false`) con nombre, teléfono opcional, RFC
-  opcional normalizado a mayúsculas, régimen fiscal opcional (3 dígitos), código postal opcional
-  (5 dígitos), límite de crédito en centavos y saldo pendiente inicial 0.
-- Gestión de clientes (alta/edición/baja) solo para `ADMIN` y `SUPERVISOR`; consulta del
-  directorio para todos los usuarios activos.
+- Alta, edición, baja lógica (`active = false`) y reactivación (`active = true`) de clientes
+  (reactivación para `ADMIN`/`SUPERVISOR`, actualización 2026-12-18) con nombre, teléfono
+  opcional, RFC opcional normalizado a mayúsculas, régimen fiscal opcional (3 dígitos), código
+  postal opcional (5 dígitos), límite de crédito en centavos y saldo pendiente inicial 0.
+- Gestión de clientes (alta/edición/baja/reactivación) solo para `ADMIN` y `SUPERVISOR`;
+  consulta del directorio para todos los usuarios activos.
 - Regla de límite de crédito al editar: no puede quedar por debajo de la deuda actual.
 - Baja bloqueada si el cliente tiene saldo pendiente.
 - Registro de abonos parciales o totales por cualquier usuario activo (incluido `CASHIER`) en
   efectivo, tarjeta, transferencia o vales; nunca con método `CREDIT`.
+- Comprobante imprimible de abono (`PaymentReceiptModal`) al registrar un abono; no es
+  comprobante fiscal (actualización 2026-12-18).
 - Abonos en efectivo: exigen un turno abierto propiedad del usuario que registra y generan un
   movimiento de caja `DEPOSIT` con `referenceType = 'CUSTOMER_PAYMENT'` para que el corte
   concilie el efectivo.
 - Historial de abonos del cliente ordenado del más reciente al más antiguo.
 - Venta a crédito desde el POS: exige cliente y valida que la deuda más el crédito no exceda el
   límite (`CREDIT_LIMIT_EXCEEDED`), sumando la deuda al cliente en la transacción de venta.
+- Devoluciones parciales y cancelación total revierten la deuda del cliente por la porción
+  `CREDIT` prorrateada o total, con piso 0 (actualización 2026-12-18).
 - Página **Clientes** con búsqueda, insignias de activos/deuda total, formularios y modales de
-  abono e historial.
+  abono, comprobante e historial.
 
 ### Fuera de alcance
 
-- Comprobante impreso de abono (el dominio devuelve `CustomerPayment`, pero no existe ticket/
-  impresión de abono; solo se muestra el historial en pantalla).
-- Facturación CFDI 4.0, complementos de pago o envío de recibos por WhatsApp.
-- Intereses, recargos, notas de crédito, condonaciones o castigo de cartera.
-- Reactivación de clientes dados de baja (no hay caso de uso ni botón).
+- Facturación CFDI 4.0, complementos de pago o envío de recibos por WhatsApp (el comprobante de
+  abono es informativo y no fiscal).
+- Intereses, recargos, notas de crédito fiscales, condonaciones o castigo de cartera.
 - Duplicados/fusión de clientes o estado de cuenta exportable.
 - Límite de crédito global o por sucursal; sincronización remota.
 
@@ -70,7 +78,7 @@ turno.
 
 | Actor | Permisos |
 | --- | --- |
-| Administrador / Supervisor | Crear, editar y dar de baja clientes; consultar directorio e historial; registrar abonos. |
+| Administrador / Supervisor | Crear, editar, dar de baja y reactivar clientes; consultar directorio e historial; registrar abonos. |
 | Cajero | Consultar directorio e historial; registrar abonos de clientes activos (incluido efectivo si tiene turno abierto). No puede crear/editar/dar de baja clientes. |
 | Sistema | Valida RFC/régimen/CP, límite contra deuda, propiedad del turno y conciliación de caja; audita operaciones. |
 
@@ -150,6 +158,11 @@ const deactivateCustomerSchema = z.object({
   customerId: z.string().trim().min(1).max(64),
 });
 
+const reactivateCustomerSchema = z.object({
+  actorUserId: z.string().trim().min(1).max(64),
+  customerId: z.string().trim().min(1).max(64),
+});
+
 const customerPaymentSchema = z.object({
   userId: z.string().trim().min(1).max(64),
   customerId: z.string().trim().min(1).max(64),
@@ -179,11 +192,20 @@ const listCustomerPaymentsSchema = z.object({
   `currentDebtCents + creditCents <= creditLimitCents` (`CREDIT_LIMIT_EXCEEDED`); al confirmar
   la venta suma la deuda con `customers.addDebt` dentro de la misma transacción. Una venta
   totalmente en efectivo con un cliente inactivo seleccionado no se bloquea por esta regla.
+- **Devoluciones parciales con crédito (actualización 2026-12-18):** `ReturnSale` reduce la deuda
+  del cliente por la porción `CREDIT` prorrateada que corresponda al reembolso de la devolución
+  (`allocateReturnPayments` sobre los pagos originales), con `customers.reduceDebt` y piso 0
+  dentro de la misma transacción. La reducción se audita en `SALE_RETURNED` con
+  `creditReversedCents`.
 - **Cancelación de venta con crédito:** `CancelSale` (ver `specs/001-pos-checkout.md` y
   `002-cash-shifts.md`) reduce la deuda del cliente por la porción `CREDIT` con
   `customers.reduceDebt` (con piso 0) en la misma transacción de la cancelación; si el cliente ya
   no existe o la deuda fue modificada, la reducción nunca deja saldo negativo. Si la venta tenía
   porción `CASH`, también se valida el efectivo disponible del turno antes de escribir.
+- **Reactivación (actualización 2026-12-18):** `ReactivateCustomer` valida `actorUserId` y
+  `customerId` con Zod, exige rol `ADMIN` o `SUPERVISOR` activo (`PERMISSION_DENIED`), carga el
+  cliente (`CUSTOMER_NOT_FOUND`), marca `active = true`, actualiza `updatedAt` con el `Clock`
+  inyectado y audita `CUSTOMER_REACTIVATE` con `{ name }`; conserva límite, deuda e historial.
 - **Abonos:**
   - Usuario existente y activo (`USER_NOT_FOUND` / `USER_INACTIVE`); cliente existente y activo
     (`CUSTOMER_NOT_FOUND` / `CUSTOMER_INACTIVE`).
@@ -199,6 +221,8 @@ const listCustomerPaymentsSchema = z.object({
     `Abono de ${customer.name}` y `syncStatus = 'PENDING'`. El depósito incrementa el efectivo
     esperado del turno según `specs/001-pos-checkout.md` / `002-cash-shifts.md`.
   - Se audita `CUSTOMER_PAYMENT` con `paymentId`, `amountCents`, `method` y `shiftId`.
+  - La UI muestra el comprobante imprimible de abono (`PaymentReceiptModal`) al recibir el
+    `CustomerPayment` retornado por `RegisterCustomerPayment`.
 - **Historial:** `ListCustomerPayments` exige `actorUserId` (Zod), relee al actor dentro de la
   unidad de trabajo y exige que exista, esté activo y tenga cualquier rol válido (`ALL_ROLES`,
   según `specs/005`); luego `listPayments(customerId)` devuelve los abonos del cliente ordenados
@@ -210,7 +234,7 @@ const listCustomerPaymentsSchema = z.object({
 
 ## 6. Flujos
 
-### 6.1 Alta / edición / baja de cliente
+### 6.1 Alta / edición / baja / reactivación de cliente
 
 1. Validar con Zod y verificar rol `ADMIN` o `SUPERVISOR`.
 2. Alta: guardar con `currentDebtCents = 0`, `active = true`, fechas de creación/actualización y
@@ -219,11 +243,14 @@ const listCustomerPaymentsSchema = z.object({
    `CUSTOMER_UPDATE`.
 4. Baja: cargar cliente, rechazar si tiene deuda, marcar `active = false` y auditar
    `CUSTOMER_DEACTIVATE`.
-5. La UI **Clientes** busca por nombre, teléfono o RFC; muestra badge de activos y de deuda
+5. Reactivación (`ReactivateCustomer`, actualización 2026-12-18): verificar rol
+   `ADMIN`/`SUPERVISOR`, cargar cliente (`CUSTOMER_NOT_FOUND`), marcar `active = true`,
+   actualizar `updatedAt` y auditar `CUSTOMER_REACTIVATE`; botón `Reactivar` en filas inactivas.
+6. La UI **Clientes** busca por nombre, teléfono o RFC; muestra badge de activos y de deuda
    total (`Fiado $…`) de clientes activos; los no administradores/supervisores no ven botones
-   de alta/edición/baja.
+   de alta/edición/baja/reactivación.
 
-### 6.2 Registro de abono
+### 6.2 Registro de abono y comprobante
 
 1. En **Clientes**, el botón de abono se habilita para clientes activos con deuda > 0; abre modal
    con saldo pendiente, importe (prefijado al saldo), método (Efectivo, Tarjeta, Transferencia,
@@ -232,7 +259,12 @@ const listCustomerPaymentsSchema = z.object({
    de uso también lo rechaza sin `shiftId` o con turno ajeno/cerrado.
 3. `RegisterCustomerPayment` valida y, en una sola unidad de trabajo, aplica el abono, inserta
    el `DEPOSIT` si es efectivo y audita.
-4. La UI recarga clientes y cierra el modal; muestra errores de negocio en el modal.
+4. Al completarse, `CustomersPage` guarda el `CustomerPayment` retornado y abre
+   `PaymentReceiptModal` ("Comprobante de abono"): muestra fecha, cliente, **Registró** (cajero),
+   forma de pago, referencia si existe, **Saldo anterior**, **Abono** y **Saldo pendiente**, con
+   botones **Imprimir** (`window.print()`) y **Entendido** y la leyenda impresa "Documento
+   informativo del abono; no es un comprobante fiscal.".
+5. La UI recarga clientes y cierra el modal de abono; muestra errores de negocio en el modal.
 
 ### 6.3 Historial
 
@@ -365,13 +397,41 @@ Entonces se rechaza con CREDIT_LIMIT_EXCEEDED o CREDIT_REQUIRES_CUSTOMER
 Y no se registra venta ni deuda
 ```
 
+### CA-12 — Comprobante de abono y reactivación de cliente (actualización 2026-12-18)
+
+```gherkin
+Dado un abono registrado correctamente en efectivo o por otro método
+Cuando la UI recibe el CustomerPayment
+Entonces abre un comprobante imprimible con cliente, cajero, forma de pago, referencia opcional, saldo anterior, abono y saldo pendiente
+Y muestra la leyenda "Documento informativo del abono; no es un comprobante fiscal."
+Y permite imprimir o cerrar sin modificar datos
+```
+
+```gherkin
+Dado un cliente inactivo
+Cuando un administrador o supervisor lo reactiva
+Entonces active pasa a true, updatedAt se actualiza y se audita CUSTOMER_REACTIVATE, conservando límite, deuda e historial
+Cuando un cajero intenta reactivarlo o el cliente no existe
+Entonces se rechaza con PERMISSION_DENIED o CUSTOMER_NOT_FOUND sin modificarlo
+```
+
+### CA-13 — Devoluciones parciales revierten deuda de crédito (actualización 2026-12-18)
+
+```gherkin
+Dada una venta a crédito total o mixta con deuda pendiente
+Cuando se registra una devolución parcial de una línea con pago CREDIT
+Entonces la deuda del cliente se reduce por la porción prorrateada de crédito, sin bajar de cero
+Y la reducción queda auditada en SALE_RETURNED con creditReversedCents
+Y si la venta se devuelve por completo la deuda neta revertida no excede el crédito original
+```
+
 ---
 
 ## 8. Errores
 
 | Código | Causa |
 | --- | --- |
-| `CUSTOMER_NOT_FOUND` | Cliente inexistente en edición, abono o venta a crédito |
+| `CUSTOMER_NOT_FOUND` | Cliente inexistente en edición, baja, reactivación, abono o venta a crédito |
 | `CUSTOMER_INACTIVE` | Cliente dado de baja en abono o en venta con porción a crédito |
 | `INVALID_CREDIT_LIMIT` | Nuevo límite menor que la deuda actual |
 | `CUSTOMER_HAS_DEBT` | Baja de cliente con saldo pendiente |
@@ -380,7 +440,7 @@ Y no se registra venta ni deuda
 | `CREDIT_REQUIRES_CUSTOMER` | Venta con pago `CREDIT` sin cliente (checkout) |
 | `CREDIT_LIMIT_EXCEEDED` | Venta a crédito excede el límite (checkout) |
 | `SHIFT_NOT_FOUND` / `SHIFT_NOT_OPEN` / `SHIFT_ACCESS_DENIED` | Turno inexistente, cerrado o de otro usuario en abono en efectivo |
-| `USER_NOT_FOUND` / `USER_INACTIVE` / `PERMISSION_DENIED` | Usuario inexistente/inactivo o rol sin permiso de gestión |
+| `USER_NOT_FOUND` / `USER_INACTIVE` / `PERMISSION_DENIED` | Usuario inexistente/inactivo o rol sin permiso de gestión (incluida la reactivación, solo `ADMIN`/`SUPERVISOR`) |
 
 Los errores de formato (nombre vacío, RFC/régimen/CP inválidos, importe o método inválido) los
 rechaza Zod antes de la transacción.
@@ -389,12 +449,15 @@ rechaza Zod antes de la transacción.
 
 ## 9. Persistencia
 
-- Tablas existentes: `customers`, `customer_payments`, `cash_movements`, `sales` (referencia
-  opcional a cliente), `audit_logs`.
-- No se requiere migración nueva: `customers` ya incluye `rfc`, `fiscal_regime`, `zip_code`,
-  `credit_limit_cents`, `current_debt_cents`, `active`, fechas y `sync_status`;
-  `customer_payments` ya incluye `shift_id`, `method` restringido a `CASH|CARD|TRANSFER|VOUCHER`
-  y `sync_status`.
+- Tablas: `customers`, `customer_payments`, `cash_movements`, `sales` (referencia opcional a
+  cliente), `sale_returns*` (devoluciones parciales) y `audit_logs` (16 tablas en el esquema
+  Drizzle).
+- `customers` ya incluye `rfc`, `fiscal_regime`, `zip_code`, `credit_limit_cents`,
+  `current_debt_cents`, `active`, fechas y `sync_status`; `customer_payments` incluye `shift_id`,
+  `method` restringido a `CASH|CARD|TRANSFER|VOUCHER` y `sync_status`. La migración v2
+  (`0001_deep_scarecrow.sql` / `src-tauri/migrations/0001_sale_returns.sql`) agrega las tablas de
+  devoluciones, `sales.cancelled_in_shift_id`, `sale_items.unit` y `users.password_hash`;
+  verificada con `cargo test --manifest-path src-tauri/Cargo.toml --lib` (14 pruebas).
 - `customer_payments` es de solo inserción; la deuda del cliente y el pago (más el `DEPOSIT` en
   efectivo) se actualizan en la misma unidad de trabajo.
 - En memoria el rollback es atómico por snapshot. El adaptador Drizzle implementa los contratos y
@@ -403,7 +466,8 @@ rechaza Zod antes de la transacción.
   pruebas), build Tauri debug y arranque del ejecutable con base nueva íntegra.
 - Actualización 2026-12-16: la UI ya consume el adaptador Drizzle mediante `bootstrapApp()`:
   SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y seed en memoria solo con `?demo=1` (o
-  fallback `:memory:` con aviso si falta OPFS).
+  fallback `:memory:` con aviso si falta OPFS). Los repositorios Drizzle que escriben timestamps
+  reciben un `Clock` inyectado (`SystemClock` en el composition root).
 
 ---
 
@@ -424,35 +488,48 @@ rechaza Zod antes de la transacción.
     rechazo de actores inexistentes, inactivos o con rol inválido, además de `actorUserId` vacío.
   - Venta a crédito con cliente inactivo rechazada con `CUSTOMER_INACTIVE` sin crear venta ni
     deuda; venta en efectivo con ese mismo cliente permitida.
+  - Reactivación de clientes inactivos: permitida a `ADMIN`/`SUPERVISOR` (deja `active = true`,
+    actualiza `updatedAt` y audita `CUSTOMER_REACTIVATE`), rechazada a cajero
+    (`PERMISSION_DENIED`) y cliente inexistente (`CUSTOMER_NOT_FOUND`).
 - Flujos de venta a crédito y actualización/rollback de deuda cubiertos en
-  `src/core/use-cases/checkout/complete-sale.test.ts`; reversión de deuda por cancelación total
-  cubierta en `src/core/use-cases/checkout/cancel-sale.test.ts`.
-- Suite completa (actualización 2026-12-17): **180 pruebas en verde** en 21 archivos
-  (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit`, `npm run build`, build
-  Tauri debug/release, instaladores MSI/NSIS y smoke web/Tauri limpios. El smoke E2E web OPFS
-  automatizado (`npm run test:e2e`) cubre persistencia de datos y respaldo/restauración cifrada con
-  firma `.sig` en navegador real; el smoke Tauri cubre el flujo de escritorio con reinicio.
+  `src/core/use-cases/checkout/complete-sale.test.ts`; reversión de deuda por cancelación total en
+  `src/core/use-cases/checkout/cancel-sale.test.ts`; reducción proporcional de deuda de crédito por
+  devolución parcial (`creditReversedCents`, piso 0) en
+  `src/core/use-cases/checkout/return-sale.test.ts` y el prorrateo en
+  `src/core/domain/returns.test.ts`.
+- Suite completa (actualización 2026-12-19): **214 pruebas en verde** en 23 archivos
+  (`npm test`), 14 pruebas Rust (`cargo test --lib`, migración v2), `npx tsc --noEmit` y
+  `npm run build`; smoke Tauri de escritorio y revalidación nativa del respaldo v3/Ed25519
+  (73 aserciones) ejecutados sobre el build Tauri debug actual. El smoke E2E web OPFS
+  automatizado (`npm run test:e2e`) cubre persistencia de datos y respaldo/restauración cifrada v3
+  con `.sig` Ed25519 y código de recuperación en navegador real; no cubre comprobante de abono,
+  reactivación de clientes ni devoluciones parciales. El comprobante imprimible no tiene prueba de
+  UI automatizada (se valida por revisión de componente y suite de dominio).
 
 ---
 
 ## 11. Riesgos
 
-1. **Sin comprobante impreso de abono.** RF-04.2 menciona emisión de comprobante de abono; el
-   dominio registra el pago y la UI muestra el historial, pero no existe ticket imprimible ni
-   envío al cliente.
+1. **Comprobante de abono no fiscal (resuelto 2026-12-18).** Existe `PaymentReceiptModal`
+   imprimible (`window.print()`) con cliente, cajero, forma de pago, referencia, saldo anterior,
+   abono y saldo pendiente, y leyenda explícita de que no es comprobante fiscal. No se envía por
+   WhatsApp ni correo y no constituye CFDI/complemento de pago.
 2. **Atomicidad SQLite nativa verificada en ejecución.** Misma sesión transaccional de
    `specs/001-pos-checkout.md` que el checkout: verificado 2026-12-16 con `cargo test --lib`
    (14 pruebas), build Tauri debug y arranque del ejecutable con base nueva en WAL e
    `integrity_check = ok`. La UI usa SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y
    memoria solo con `?demo=1` (o fallback `:memory:` con aviso). El flujo general de la app Tauri
-   de escritorio se validó el 2026-12-17 vía WebView2 CDP y smoke automatizado; el guardado/lectura
-   nativo SAF de respaldo, `.sig` y CSV se validó el 2026-12-17 en emulador Android API 37
-   (manual, no CI).
+   de escritorio se validó vía WebView2 CDP y smoke automatizado; actualización 2026-12-19: smoke
+   Tauri de escritorio y revalidación nativa del respaldo v3/Ed25519 (73 aserciones) ejecutados
+   sobre el build actual, con CI opcional/cerrada y sin pendiente operativo. La repetición manual
+   de la validación SAF Android sobre el build v3/Ed25519 no está automatizada y queda como
+   verificación manual opcional (la validación del 2026-12-17 corresponde al build v2/HMAC previo).
 3. **Cliente inactivo en venta a crédito (resuelto 2026-12-16).** `CompleteSale` valida
    `customer.active` dentro del bloque de crédito y rechaza con `CUSTOMER_INACTIVE` antes de
    escribir; la UI sigue listando solo clientes activos para la selección.
-4. **Sin reactivación de clientes.** La baja lógica es terminal desde la UI y no existe caso de
-   uso de reactivación.
+4. **Reactivación de clientes (resuelto 2026-12-18).** `ReactivateCustomer` permite a
+   `ADMIN`/`SUPERVISOR` reactivar clientes inactivos con auditoría `CUSTOMER_REACTIVATE` y botón
+   `Reactivar` en Clientes; conserva límite, deuda e historial.
 5. **Datos fiscales sin CFDI.** RFC/régimen/CP se almacenan y validan para preparación de CFDI
    4.0, pero no hay facturación, complemento de pago ni cancelación fiscal.
 6. **Historial autorizado (resuelto 2026-12-16).** `ListCustomerPayments` exige `actorUserId` y

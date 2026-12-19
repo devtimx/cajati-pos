@@ -1,6 +1,6 @@
 # 001 — Cobro de ticket y venta (POS MVP)
 
-- **Estado:** Borrador implementado (MVP v0.1), pendiente de aprobación formal.
+- **Estado:** Cerrado (MVP v0.2) — implementado y aprobado.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
 - **Revisión:** 2026-12-16 — nota de estado: UI conectada a SQLite nativo/Wasm-OPFS, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de verificación: puente Rust compilado y probado (14 pruebas), ejecutable y migración 1 verificados; respaldo/restauración nativa Tauri implementados con validación de integridad, esquema y administrador activo; criterios de aceptación sin cambios.
@@ -9,9 +9,12 @@
 - **Revisión:** 2026-12-16 — nota de revisión autorizada: descuentos manuales por línea expuestos en la UI de cobro con autorización de supervisor/administrador por PIN (`PaymentModal` envía `discountCents` por línea y `authorizerUserId`/`authorizerPin`); respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1; smoke E2E web OPFS automatizado (`npm run test:e2e`); suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-17 — nota de validación: flujo completo de UI validado en la app Tauri de escritorio vía WebView2 CDP (configuración inicial, supervisor, producto/Kardex, turno, venta con descuento y PIN, respaldo cifrado v2, restauración, recarga y reinicio del proceso); guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-17 — nota de revisión autorizada: descuentos globales del ticket prorrateados por línea antes de impuestos (con atajos predefinidos 5 %, 10 %, 15 % y 20 %) bajo la misma autorización/auditoría por PIN que los descuentos manuales; cancelación total de ventas del turno abierto (`CancelSale`, `ListShiftSales`) con motivo, PIN de supervisor/administrador, devolución de stock por Kardex `RETURN`, reversión de deuda y reembolso de efectivo validado; firma separada `.sig` HMAC-SHA256 derivada de contraseña (no es firma de clave pública/privada) y diálogo nativo de guardado/lectura; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios, se agregan CA-13 y CA-14.
+- **Revisión:** 2026-12-18 — nota de revisión autorizada (deuda técnica MVP): devoluciones parciales por ítem (`ReturnSale`, prorrateo entero acumulado BigInt half-up, reembolso proporcional por método y `SALE_REFUND`), búsqueda de ventas por folio (`LookupSale`) y cancelación total ampliada a ventas de cualquier turno con turno propio abierto (mismo turno `SALE_CANCEL` informativo; otro turno `SALE_REFUND` y `cancelledInShiftId`; bloqueada si la venta ya tiene devoluciones); `sale_items.unit` persistido (16 tablas, migración v2); suite 214 pruebas/23 archivos y 14 Rust; se conservan los criterios previos, CA-14 se amplía y se agregan CA-15 y CA-16.
+- **Revisión:** 2026-12-19 — nota de alcance: la firma de código con CA, las certificaciones y el empaquetado/firma de distribución (MSI/NSIS, APK/AAB Android de release, tiendas) no son pendientes del proyecto y son responsabilidad de quien use o distribuya el proyecto; los instaladores locales se generan sin firma; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-19 — nota de cierre formal (autorizada por el propietario del proyecto): spec cerrada y aprobada sobre el MVP v0.2; CI (`.github/workflows/ci.yml`) queda como opcional y no bloqueante, con su ejecución en GitHub Actions dada por cerrada; las fases futuras (CFDI 4.0, sincronización remota, ESC/POS nativo, terminales de pago, impuestos configurables, etc.) quedan pendientes de decisión futura y no son deuda activa; criterios de aceptación sin cambios.
 - **Módulo:** `pos` (Punto de Venta y Cobro).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 1 (RF-01.1 a RF-01.6) y §4 Modelo de Datos.
-- **Implementación:** `src/core/use-cases/checkout/complete-sale.ts`, `src/core/domain/{cart,tax,money}.ts`, `src/ui/modules/pos/PosPage.tsx`.
+- **Implementación:** `src/core/use-cases/checkout/{complete-sale,cancel-sale,return-sale,lookup-sale,list-shift-sales}.ts`, `src/core/domain/{cart,tax,money,returns}.ts`, `src/core/validators/checkout.ts`, `src/ui/modules/pos/PosPage.tsx`, `src/ui/modules/shifts/ShiftSalesModal.tsx`.
 - **Dependencias:** Módulo 2 (catálogo/inventario), Módulo 3 (turnos), Módulo 4 (clientes), Módulo 5 (usuarios/roles).
 
 > Los montos se expresan siempre en **centavos enteros** (`$15.50 MXN = 1550`). Las cantidades
@@ -40,17 +43,26 @@ emitir un ticket no fiscal. La operación debe ser atómica, idempotente y utili
 - Descuento de inventario vía Kardex `OUT_SALE` y alerta de stock bajo.
 - Descuentos manuales por línea y descuento global del ticket con atajos predefinidos (5 %, 10 %,
   15 %, 20 %), ambos con PIN de supervisor/administrador (actualización 2026-12-17).
-- Cancelación total de una venta completada del turno abierto actual con motivo, PIN de
-  supervisor/administrador, devolución de stock (`RETURN`), reversión de deuda y reembolso de
-  efectivo validado (`CancelSale`/`ListShiftSales`, actualización 2026-12-17).
+- Devoluciones parciales por ítem (`ReturnSale`, actualización 2026-12-18) sobre ventas `COMPLETED`
+  de cualquier turno con turno abierto propio: cantidades limitadas a lo vendido menos lo ya
+  devuelto, motivo 3–300, PIN de supervisor/administrador, Kardex `RETURN` con
+  `referenceType = 'SALE_RETURN'`, reducción de deuda por la porción `CREDIT`, reembolso en efectivo
+  validado contra el disponible (`SALE_REFUND`), auditoría `SALE_RETURNED` y evento `sale.returned`.
+- Cancelación total de una venta `COMPLETED` de cualquier turno (`CancelSale`/`ListShiftSales`,
+  actualización 2026-12-18): con turno propio abierto, motivo y PIN de supervisor/administrador;
+  mismo turno → `SALE_CANCEL` informativo; turno cerrado/ajeno → la venta conserva su `shiftId`
+  original, se registra `cancelledInShiftId` y `SALE_REFUND` en el turno actual; bloqueada si la
+  venta tiene devoluciones parciales.
+- Búsqueda de venta por folio (`LookupSale`, actualización 2026-12-18) con turno abierto propio
+  para localizar ventas de turnos cerrados/ajenos y sus devoluciones antes de devolver o cancelar.
 - Ticket imprimible de 58/80 mm mediante el diálogo del sistema.
 
 ### Fuera de alcance de esta entrega
 
 - Tickets pausados / múltiples carritos (RF-01.3).
 - Impresión nativa ESC/POS, PDF o envío por WhatsApp (RF-01.6 se limita a `window.print()`).
-- Facturación CFDI 4.0 y devoluciones parciales por ítem (solo existe cancelación total de una
-  venta; ver §9 CA-14 y §13).
+- Facturación CFDI 4.0 y notas de crédito fiscales (las devoluciones parciales locales sí están
+  incluidas desde 2026-12-18; ver §9 CA-15).
 - Apertura/cierre de turno y cortes X/Z (Módulo 3).
 - Sincronización remota y multi-sucursal (Fase 3+).
 
@@ -152,6 +164,31 @@ const listShiftSalesSchema = z.object({
   shiftId: z.string().trim().min(1).max(64),
   userId: z.string().trim().min(1).max(64),
 });
+
+const returnSaleLineSchema = z.object({
+  saleLineId: z.string().trim().min(1).max(64),
+  quantity: z.number().finite().positive().max(100_000),
+});
+
+const returnSaleSchema = z.object({
+  saleId: z.string().trim().min(1).max(64),
+  shiftId: z.string().trim().min(1).max(64),
+  userId: z.string().trim().min(1).max(64),
+  reason: z.string().trim().min(3).max(300),
+  lines: z
+    .array(returnSaleLineSchema)
+    .min(1)
+    .max(200)
+    .refine((lines) => new Set(lines.map((line) => line.saleLineId)).size === lines.length),
+  authorizerUserId: z.string().trim().min(1).max(64),
+  authorizerPin: z.string().trim().regex(/^\d{4,6}$/),
+});
+
+const lookupSaleSchema = z.object({
+  folio: z.number().int().positive().max(999_999_999),
+  shiftId: z.string().trim().min(1).max(64),
+  userId: z.string().trim().min(1).max(64),
+});
 ```
 
 Si alguna línea tiene `discountCents > 0` o `globalDiscountCents > 0`, la solicitud debe incluir
@@ -171,8 +208,69 @@ interface CompleteSaleResult {
 }
 ```
 
-`SaleLine` conserva `productNameSnapshot`, `unitPriceCents`, `unitCostCents`, `quantity` e
-importes calculados. Cambios posteriores de precio no alteran tickets históricos.
+`SaleLine` conserva `productNameSnapshot`, `unit` (unidad del producto persistida en
+`sale_items.unit` como snapshot al momento de la venta), `unitPriceCents`, `unitCostCents`,
+`quantity` e importes calculados. Cambios posteriores de precio o de unidad del catálogo no
+alteran tickets históricos.
+
+### 5.4 Devoluciones parciales y búsqueda por folio (actualización 2026-12-18)
+
+```ts
+export interface SaleReturnItem {
+  id: string;
+  returnId: string;
+  saleLineId: string;
+  productId: string;
+  productNameSnapshot: string;
+  unit: ProductUnit;
+  quantity: number;
+  unitPriceCents: number;
+  unitCostCents: number;
+  discountCents: number;
+  subtotalCents: number;
+  taxIvaCents: number;
+  taxIepsCents: number;
+  totalCents: number;
+}
+
+export interface SaleReturnPayment {
+  id: string;
+  returnId: string;
+  method: PaymentMethod;
+  amountCents: number;
+  reference: string | null;
+}
+
+export interface SaleReturn {
+  id: string;
+  saleId: string;
+  shiftId: string;        // turno donde se procesó la devolución
+  userId: string;
+  reason: string;
+  subtotalCents: number;
+  taxIvaCents: number;
+  taxIepsCents: number;
+  discountCents: number;
+  totalCents: number;
+  createdAt: Date;
+  items: SaleReturnItem[];
+  payments: SaleReturnPayment[];
+  syncStatus: SyncStatus;
+}
+
+export interface ReturnSaleResult {
+  saleReturn: SaleReturn;
+}
+
+export interface LookupSaleResult {
+  sale: Sale;
+  returns: SaleReturn[];
+}
+```
+
+`Sale` agrega `cancelledInShiftId?: string | null` (turno que procesó una cancelación de una venta
+de otro turno; `null` en cancelaciones del mismo turno). Las devoluciones y cancelaciones registran
+movimientos de caja con `referenceType = 'SALE_RETURN'`/`'SALE'` y `referenceId = returnId`/`saleId`.
 
 ---
 
@@ -213,6 +311,31 @@ importes calculados. Cambios posteriores de precio no alteran tickets histórico
 Invariante verificada en pruebas: `subtotal + IVA + IEPS = total` para cada venta, sin
 diferencias de centavos.
 
+### 6.3 Prorrateo de devoluciones parciales (actualización 2026-12-18)
+
+Implementado en `src/core/domain/returns.ts` con aritmética entera (BigInt):
+
+- `toMilliQuantity(quantity)` convierte a milésimas con `Math.round(quantity × 1_000)` y rechaza
+  con `INVALID_QUANTITY` cantidades no finitas, ≤ 0 o que redondean a 0 milésimas.
+- Cuota acumulada half-up exacta:
+  `cumulativeProratedCents(total, totalMilli, cumulativeMilli) = floor((2 × total × cumulativeMilli + totalMilli) / (2 × totalMilli))`
+  con BigInt; si `cumulativeMilli >= totalMilli` devuelve `total`.
+- Para cada línea devuelta, con `anterior` = cantidad ya devuelta en devoluciones previas y
+  `siguiente = anterior + cantidadSolicitada`, el importe de la devolución es
+  `cuota(siguiente) − cuota(anterior)` para `totalCents`, `taxIvaCents`, `taxIepsCents` y
+  `discountCents`; `subtotalCents = totalCents − taxIvaCents − taxIepsCents`. Así cada devolución
+  cuadra (`subtotal + IVA + IEPS = total`) y una secuencia de devoluciones parciales que completa la
+  línea suma exactamente el importe original, sin centavos perdidos por redondeo.
+- Línea repetida en la solicitud → `INVALID_QUANTITY`; línea que no pertenece a la venta o cantidad
+  acumulada mayor a la vendida → `RETURN_QUANTITY_EXCEEDED`; venta ya devuelta por completo →
+  `SALE_FULLY_RETURNED`.
+- `allocateReturnPayments(sale, refundTotalCents)` agrupa los pagos originales por método en orden
+  de primera aparición, reparte el reembolso con `allocateProportional` (cociente BigInt + mayor
+  residuo con desempate por orden) y descarta cuotas de 0. La suma de los pagos devueltos es
+  exactamente `totalCents` y ningún método recibe más de lo que la venta pagó con él.
+- La devolución no cambia `sale.status` (sigue `COMPLETED`); las devoluciones previas se acumulan por
+  `saleLineId` y bloquean nuevas devoluciones/cancelación cuando ya cubren todas las líneas.
+
 ---
 
 ## 7. Flujo del caso de uso
@@ -233,6 +356,54 @@ diferencias de centavos.
 
 La UI conserva la misma `idempotencyKey` mientras el modal de cobro permanece montado; un
 doble clic o reintento no genera un segundo ticket.
+
+### 7.1 Devoluciones parciales (`ReturnSale`, actualización 2026-12-18)
+
+1. `returnSaleSchema.parse(request)` valida motivo 3–300, 1–200 líneas únicas con cantidad > 0 y
+   PIN de autorizador de 4–6 dígitos.
+2. `AuthorizeSupervisor` corre en su propia transacción **antes** de la devolución para que los
+   intentos fallidos de PIN persistan aunque la devolución se rechace.
+3. Dentro de una única unidad de trabajo: exige turno `OPEN` propio (`loadOwnedShift`), venta
+   existente (`SALE_NOT_FOUND`), venta `COMPLETED` (`SALE_NOT_CANCELLABLE`) y no devuelta por
+   completo (`SALE_FULLY_RETURNED`).
+4. Calcula las líneas con `computeSaleReturnLines` y los pagos con `allocateReturnPayments`;
+   `cashRefundCents` es la cuota `CASH` y `creditReversedCents` la cuota `CREDIT`.
+5. Valida el efectivo disponible del turno con `calculateExpectedCash(shift, sales, movements)`:
+   si `cashRefundCents > availableCash`, rechaza con `INSUFFICIENT_CASH` sin escribir.
+6. Crea `SaleReturn` + `items` + `payments` con `syncStatus = 'PENDING'`. Por cada ítem de producto
+   con `trackInventory` agrega Kardex `RETURN` (`quantity`, `unitCostCents` e `unit` originales,
+   `referenceType = 'SALE_RETURN'`, `referenceId = returnId`, notas `Devolución folio N`) y aplica
+   la proyección de stock. Si `creditReversedCents > 0` y la venta tiene cliente, reduce la deuda
+   con `customers.reduceDebt` (piso 0). Si `cashRefundCents > 0`, agrega movimiento de caja
+   `SALE_REFUND` (`referenceType = 'SALE_RETURN'`, `referenceId = returnId`); los reembolsos por
+   otros métodos no generan movimiento de caja.
+7. Guarda la devolución, audita `SALE_RETURNED` (con `authorizerUserId` y detalle `returnId`,
+   `shiftId`, `folio`, `reason`, `totalCents`, `refundedCashCents`, `creditReversedCents`,
+   `stockReturns`, `payments`, `cashMovementId`, `availableCashCents`; sin secretos), confirma y
+   publica `sale.returned` con `{ sale, saleReturn }`. Cualquier fallo revierte todo y devuelve el
+   error; la respuesta es `{ saleReturn }`.
+
+### 7.2 Búsqueda por folio y cancelación total ampliada (`LookupSale`/`CancelSale`, actualización 2026-12-18)
+
+- **`LookupSale`**: valida `lookupSaleSchema` (`folio` entero positivo ≤ 999 999 999), exige turno
+  `OPEN` propio y busca `sales.findByFolio(folio)`; si no existe lanza `SALE_NOT_FOUND`; devuelve
+  `{ sale, returns }` con las devoluciones de la venta sin escribir. Permite operar ventas de
+  turnos cerrados o ajenos, no solo las del listado del turno actual.
+- **`CancelSale` ampliado**: misma validación Zod, autorización previa por PIN y turno `OPEN`
+  propio. Además rechaza si la venta no está `COMPLETED` o si ya tiene devoluciones parciales
+  (`SALE_NOT_CANCELLABLE`, mensaje "La venta tiene devoluciones parciales; registra el resto como
+  devolución en lugar de cancelarla."). Calcula el reembolso `CASH` y revierte el crédito; valida
+  el efectivo disponible contra `calculateExpectedCash` (`INSUFFICIENT_CASH`). Devuelve stock
+  inventariable con Kardex `RETURN` (`referenceType = 'SALE'`, `referenceId = sale.id`), reduce
+  deuda de crédito (piso 0) y **siempre** agrega un movimiento de caja (`referenceType = 'SALE'`,
+  `referenceId = sale.id`), aunque el importe sea 0:
+  - venta del turno abierto actual: `SALE_CANCEL` informativo y `cancelledInShiftId = null`;
+  - venta de otro turno (cerrado o ajeno): conserva `sale.shiftId` original, registra
+    `cancelledInShiftId = currentShift.id` y agrega `SALE_REFUND` por el efectivo reembolsado, que
+    `calculateExpectedCash` resta del efectivo esperado.
+  Audita `SALE_CANCELLED` con `sourceShiftId`, `cancelledInShiftId`, `cashMovementType`,
+  `cashMovementId`, `refundedCashCents`, `creditReversedCents`, `stockReturns`, `availableCashCents`
+  y publica `sale.cancelled` con `{ sale }` tras confirmar la transacción.
 
 ---
 
@@ -257,12 +428,18 @@ doble clic o reintento no genera un segundo ticket.
   completa la venta; `CompleteSale` revalida la autorización y audita
   `SALE_DISCOUNT_AUTHORIZED`.
 - En **Turnos**, el botón **Ventas del turno** lista las ventas del turno propio (más reciente
-  primero) con estado, total y motivo de cancelación. Una venta `COMPLETED` del turno abierto se
-  puede cancelar totalmente indicando motivo (3–300 caracteres) y PIN de supervisor/administrador;
-  la cancelación devuelve stock de productos inventariables (Kardex `RETURN`), revierte la deuda
-  de la porción a crédito, valida que el efectivo disponible cubra el reembolso de la porción
-  `CASH`, registra el movimiento informativo `SALE_CANCEL`, audita `SALE_CANCELLED` y publica
-  `sale.cancelled`. No existen devoluciones parciales por ítem.
+  primero) con estado, total y motivo de cancelación. `ShiftSalesModal` permite buscar cualquier
+  venta por folio (`Buscar venta por folio (cualquier turno)` / `Buscar folio` usando `LookupSale`
+  con el turno abierto), muestra el historial de devoluciones y, en el detalle, las acciones
+  **Devolver productos** (si la venta está `COMPLETED` y quedan cantidades disponibles) y
+  **Cancelar venta** (solo si está `COMPLETED` y no tiene devoluciones; si ya hay devoluciones
+  indica que no puede cancelarse por completo). El formulario de devolución captura cantidades por
+  línea limitadas a lo pendiente, **Motivo de devolución** (3–300), **Supervisor que autoriza**,
+  **PIN del autorizador** y **Confirmar devolución**; el de cancelación captura **Motivo de
+  cancelación** y **Confirmar cancelación**. Un fallo de autorización/negocio se muestra como error
+  seguro sin afirmar éxito; al completar, `ShiftPage` refresca el resumen del turno y avisa
+  `Devolución registrada en la venta #N por $X.XX.`. Las devoluciones parciales y cancelaciones
+  descuentan stock (Kardex `RETURN`), revierten deuda de crédito y reflejan `SALE_REFUND` en caja.
 - El crédito exige cliente y valida `deuda + cargo ≤ límite`.
 - Al confirmar se muestra un ticket imprimible con desglose de IVA/IEPS y métodos de pago.
 - El layout es operable con teclado y táctil en escritorio, tablet y móvil.
@@ -405,17 +582,48 @@ Cuando falta el PIN o es incorrecto
 Entonces se rechaza con PERMISSION_DENIED o INVALID_PIN sin crear la venta
 ```
 
-### CA-14 — Cancelación total de venta del turno
+### CA-14 — Cancelación total de venta (mismo turno o turno cerrado/ajeno; actualizado 2026-12-18)
 
 ```gherkin
-Dada una venta COMPLETED del turno abierto propio con líneas inventariables y/o pago a crédito
+Dada una venta COMPLETED de cualquier turno, sin devoluciones parciales, y un turno OPEN propio
 Cuando el cajero la cancela con motivo y PIN de supervisor/administrador
 Entonces la venta queda CANCELLED con cancelledAt, cancelledByUserId y cancellationReason
 Y el stock se devuelve con movimientos RETURN y la deuda de crédito se reduce
-Y si hay porción en efectivo se valida que el efectivo disponible alcance y se agrega SALE_CANCEL
+Y si hay porción en efectivo se valida que el efectivo disponible alcance
+Y si la venta es del turno actual se agrega el movimiento informativo SALE_CANCEL y cancelledInShiftId queda null
+Y si la venta es de otro turno se conserva su shiftId original, se agrega SALE_REFUND en el turno actual y cancelledInShiftId es el turno actual
 Y se audita SALE_CANCELLED y se publica sale.cancelled
-Cuando la venta es de otro turno, ya fue cancelada o no existe
+Cuando la venta ya fue cancelada, no está COMPLETED, tiene devoluciones parciales o no existe
 Entonces se rechaza con SALE_NOT_CANCELLABLE o SALE_NOT_FOUND sin modificar datos
+Cuando el turno del cajero no está abierto o es ajeno
+Entonces se rechaza con SHIFT_NOT_OPEN o SHIFT_ACCESS_DENIED sin modificar datos
+```
+
+### CA-15 — Devoluciones parciales por ítem (actualización 2026-12-18)
+
+```gherkin
+Dada una venta COMPLETED de cualquier turno con pago mixto o crédito y productos inventariables
+Y un turno OPEN propio
+Cuando el cajero registra una devolución con cantidades parciales, motivo de 3–300 caracteres y PIN de supervisor/administrador
+Entonces se crea un SaleReturn PENDING con ítems y pagos prorrateados en centavos enteros
+Y el importe de cada línea es la diferencia de cuotas acumuladas half-up y al completar la línea la suma coincide con el importe original
+Y el reembolso se reparte entre los métodos originales en proporción a lo pagado, sin exceder ninguno
+Y el stock regresa por Kardex RETURN con referenceType SALE_RETURN y referenceId del return
+Y la deuda se reduce por la porción CREDIT y el efectivo se reembolsa con SALE_REFUND validado contra el efectivo disponible
+Y se audita SALE_RETURNED y se publica sale.returned
+Cuando la cantidad excede lo vendido menos lo devuelto, la línea no pertenece a la venta, se repite, ya no queda cantidad o el efectivo no alcanza
+Entonces se rechaza con RETURN_QUANTITY_EXCEEDED, INVALID_QUANTITY, SALE_FULLY_RETURNED o INSUFFICIENT_CASH sin escribir cambios
+```
+
+### CA-16 — Búsqueda de venta por folio y operación entre turnos (actualización 2026-12-18)
+
+```gherkin
+Dado un turno OPEN propio y una venta COMPLETED de un turno cerrado o ajeno con folio N
+Cuando el cajero busca la venta por folio
+Entonces LookupSale devuelve la venta y sus devoluciones previas sin modificar datos
+Y puede devolverla parcialmente o cancelarla desde el turno actual con el movimiento de caja que corresponda
+Cuando el folio no es válido, no existe, el turno propio no está abierto o es ajeno
+Entonces Zod rechaza la solicitud o se rechaza con SALE_NOT_FOUND, SHIFT_NOT_OPEN, SHIFT_ACCESS_DENIED o USER_INACTIVE sin modificar datos
 ```
 
 ---
@@ -425,13 +633,13 @@ Entonces se rechaza con SALE_NOT_CANCELLABLE o SALE_NOT_FOUND sin modificar dato
 | Código | Causa | Efecto |
 | --- | --- | --- |
 | `EMPTY_CART` | Carrito sin líneas al calcular | Rechazo |
-| `INVALID_QUANTITY` | Cantidad ≤ 0 o no finita | Rechazo |
+| `INVALID_QUANTITY` | Cantidad ≤ 0, no finita o línea repetida en devolución | Rechazo |
 | `INVALID_PRICE` | Monto no entero o negativo | Rechazo |
 | `INVALID_DISCOUNT` | Descuento mayor al importe | Rechazo |
 | `INVALID_TAX_RATE` | Tasa fuera de rango | Rechazo |
 | `PRODUCT_NOT_FOUND` / `PRODUCT_INACTIVE` | Producto inexistente o dado de baja | Rechazo |
 | `INSUFFICIENT_STOCK` | Cantidad mayor al stock | Rechazo |
-| `SHIFT_NOT_FOUND` / `SHIFT_NOT_OPEN` / `SHIFT_USER_MISMATCH` | Turno inválido | Rechazo |
+| `SHIFT_NOT_FOUND` / `SHIFT_NOT_OPEN` / `SHIFT_USER_MISMATCH` / `SHIFT_ACCESS_DENIED` | Turno inválido, cerrado o ajeno | Rechazo |
 | `USER_NOT_FOUND` / `USER_INACTIVE` | Usuario inválido | Rechazo |
 | `PAYMENT_AMOUNT_MISMATCH` | Suma de pagos ≠ total | Rechazo |
 | `CASH_TENDER_INVALID` | Efectivo recibido insuficiente o sin pago en efectivo | Rechazo |
@@ -440,9 +648,11 @@ Entonces se rechaza con SALE_NOT_CANCELLABLE o SALE_NOT_FOUND sin modificar dato
 | `CUSTOMER_INACTIVE` | Cliente dado de baja en venta con porción a crédito o abono | Rechazo |
 | `CREDIT_LIMIT_EXCEEDED` | Deuda + cargo > límite | Rechazo |
 | `TAX_CONFIGURATION_INVALID` | Configuración fiscal inconsistente | Rechazo |
-| `SALE_NOT_FOUND` | Venta inexistente al cancelar | Rechazo |
-| `SALE_NOT_CANCELLABLE` | Venta de otro turno, ya cancelada o no `COMPLETED` | Rechazo |
-| `INSUFFICIENT_CASH` | Efectivo del turno insuficiente para reembolsar la porción `CASH` cancelada | Rechazo |
+| `SALE_NOT_FOUND` | Venta inexistente al cancelar, devolver o buscar por folio | Rechazo |
+| `SALE_NOT_CANCELLABLE` | Venta no `COMPLETED`, ya cancelada o con devoluciones parciales | Rechazo |
+| `RETURN_QUANTITY_EXCEEDED` | Línea ajena a la venta o cantidad acumulada mayor a la vendida al devolver | Rechazo |
+| `SALE_FULLY_RETURNED` | La venta ya fue devuelta por completo | Rechazo |
+| `INSUFFICIENT_CASH` | Efectivo del turno insuficiente para reembolsar la porción `CASH` cancelada o devuelta | Rechazo |
 
 Los códigos son estables y transportables; en una futura API se mapean a RFC 9457.
 
@@ -472,12 +682,16 @@ Los códigos son estables y transportables; en una futura API se mapean a RFC 94
 | Carrito, descuentos, granel, cuadratura | `src/core/domain/cart.test.ts` |
 | IVA 16/0/exento, IEPS tasa/cuota, precios sin impuestos | `src/core/domain/tax.test.ts` |
 | Descuento manual/global, clamp en carrito y reparto exacto | `src/ui/store/pos-store.test.ts`, `src/core/domain/cart.test.ts` |
-| Cancelación total, devolución de stock/deuda/efectivo, permisos y listado del turno | `src/core/use-cases/checkout/cancel-sale.test.ts` |
-| Smoke E2E web OPFS (descuentos con PIN, venta global 10 %, cancelación, respaldo cifrado con `.sig`, restauración y persistencia) | `scripts/e2e-smoke.mjs` (`npm run test:e2e`) |
+| Cancelación total (mismo turno y turnos cerrados/ajenos con `SALE_REFUND`/`cancelledInShiftId`), bloqueo con devoluciones, devolución de stock/deuda/efectivo, permisos y listado del turno | `src/core/use-cases/checkout/cancel-sale.test.ts` |
+| Devoluciones parciales: prorrateo acumulado BigInt half-up, reparto proporcional de pagos, reembolso por método y cuadratura de centavos | `src/core/domain/returns.test.ts` |
+| `ReturnSale` (Kardex `RETURN` `SALE_RETURN`, reducción de crédito, `SALE_REFUND`, auditoría, evento, rollback), búsqueda por folio (`LookupSale`) y rechazos de autorización/cantidades/efectivo | `src/core/use-cases/checkout/return-sale.test.ts` |
+| Smoke E2E web OPFS (descuentos con PIN, venta global 10 %, cancelación, respaldo cifrado v3 con recuperación y firma Ed25519 `.sig` v2, restauración con código y persistencia; no cubre devoluciones parciales, reactivaciones, login con contraseña, comprobante de abono ni exportación CSV) | `scripts/e2e-smoke.mjs` (`npm run test:e2e`) |
 | Smoke Tauri escritorio (flujo POS, cancelación y persistencia tras reinicio) | `scripts/tauri-smoke.mjs` |
 
-Comando: `npm test`. La suite debe permanecer en verde; no se permite omitir o debilitar
-pruebas para integrar cambios.
+Comando: `npm test`. Estado de la suite (2026-12-18): **214 pruebas en verde en 23 archivos**,
+`tsc --noEmit`, `npm run build`, `cargo test --manifest-path src-tauri/Cargo.toml --lib` (14 pruebas,
+incluida la migración v2) y smoke E2E web v3. La suite debe permanecer en verde; no se permite
+omitir o debilitar pruebas para integrar cambios.
 
 ---
 
@@ -503,20 +717,45 @@ pruebas para integrar cambios.
    (`scripts/tauri-smoke.mjs`, también en CI). El guardado/lectura nativo SAF de Android (respaldo
    cifrado, `.sig` y CSV, cancelación de diálogos, restauración con firma y rechazo de contraseña
    incorrecta) se validó el 2026-12-17 en emulador API 37 con la APK debug; es validación manual no
-   automatizada en CI. Queda pendiente generar APK/AAB Android de release y envolver en la unidad de
-   trabajo las escrituras que hoy ocurren fuera de ella.
-2. **Unit snapshot en ticket:** `SaleLine` aún no persiste la unidad; la UI consulta el
-   catálogo para mostrar `kg`/`L`. Persistirla es un cambio de esquema pendiente.
-3. **Sin impresión ESC/POS nativa:** solo `window.print()`.
-4. **Autenticación PIN (actualizado 2026-12-16):** el login por usuario/PIN, roles y el primer
+   automatizada en CI. Actualización 2026-12-18: las escrituras de los repositorios Drizzle reciben
+   un `Clock` inyectado (`SystemClock` en el composition root; `DrizzleCheckoutUnitOfWork(db,
+   transactions?, clock?)`) y ya no usan `new Date()` directo; la persistencia de devoluciones,
+   `sale_items.unit` y `users.password_hash` agregó la migración v2 (`sale_returns*`), verificada
+   con 14 pruebas Rust incluida la actualización de versión 2. Actualización 2026-12-19: el smoke
+   Tauri de escritorio (`scripts/tauri-smoke.mjs`) y la revalidación nativa del respaldo
+   v3/Ed25519 (73 aserciones: sobre v3 AES-256-GCM/PBKDF2 600k, `.sig` v2 Ed25519, rechazos sin
+   alterar el estado, restauración con código normalizado y `.sig` y con contraseña, 16 tablas de
+   app más `_sqlx_migrations`, `integrity_check = ok`, `foreign_key_check` sin violaciones y
+   auditoría sin secretos) se ejecutaron sobre el build actual. CI (`.github/workflows/ci.yml`) es
+   opcional y no bloqueante; su ejecución en GitHub Actions se da por cerrada. La repetición manual
+   de la validación SAF Android sobre el build v3/Ed25519 no está automatizada y queda como
+   verificación manual opcional (la validación documentada del 2026-12-17 corresponde al build
+   v2/HMAC previo). La APK universal debug v3/Ed25519 actual se compiló correctamente el
+   2026-12-19 (4 ABIs); no se instaló ni validó en emulador. El empaquetado/firma de distribución Android (APK/AAB de release), la firma de
+   código con CA y cualquier certificación no son pendientes del proyecto: son responsabilidad de
+   quien use o distribuya el proyecto.
+2. **Unit snapshot en ticket (resuelta — 2026-12-18):** `SaleLine.unit` se persiste en
+   `sale_items.unit` como snapshot al momento de la venta (migración v2); los tickets históricos ya
+   no dependen del catálogo actual.
+3. **Sin impresión ESC/POS nativa:** solo `window.print()`; la impresión nativa queda en fases
+   futuras. La firma de código con CA y las certificaciones de distribución no son pendientes del
+   proyecto: son responsabilidad de quien use o distribuya el proyecto.
+4. **Autenticación PIN (actualizado 2026-12-18):** el login por usuario/PIN y por contraseña
+   opcional, roles, primer administrador, autocambio de PIN/contraseña y restablecimiento por
    administrador están implementados en `specs/005-users-pin-roles.md`; en una instalación sin
    usuarios la UI exige crear el primer administrador antes de iniciar sesión. La UI almacena solo
-   `SessionUser` (`id`, `name`, `role`, `active`) sin `pinHash` ni estado de bloqueo.
-5. **Descuentos y cancelación (actualizado 2026-12-17).** Descuentos manuales por línea y globales
-   del ticket (atajos 5/10/15/20 % o importe) con PIN de supervisor/administrador; el reparto
-   global es exacto por mayor residuo antes de impuestos y la UI limita ambos al bruto disponible.
-   La cancelación total (`CancelSale`) solo aplica a ventas `COMPLETED` del turno abierto actual;
-   no existen devoluciones parciales de ítems, cancelación de ventas de turnos cerrados/ajenos ni
-   edición de ventas canceladas. El efectivo de la cancelación se valida contra el esperado
-   actual; las ventas canceladas dejan de sumar en `cashSalesOf`, por lo que `SALE_CANCEL` es
-   informativo y no se resta dos veces.
+   `SessionUser` (`id`, `name`, `role`, `hasPassword`, `active`) sin `pinHash`/`passwordHash` ni
+   estado de bloqueo.
+5. **Descuentos, devoluciones y cancelación (actualizado 2026-12-18).** Descuentos manuales por
+   línea y globales del ticket (atajos 5/10/15/20 % o importe) con PIN de supervisor/administrador;
+   el reparto global es exacto por mayor residuo antes de impuestos y la UI limita ambos al bruto
+   disponible. Las devoluciones parciales (`ReturnSale`) y la cancelación total de ventas de
+   cualquier turno (`CancelSale`) con turno propio `OPEN` están implementadas: las devoluciones se
+   prorratean con cuotas acumuladas BigInt half-up, devuelven stock por Kardex `RETURN`
+   (`SALE_RETURN`), reducen deuda de crédito y reembolsan con `SALE_REFUND` solo la porción en
+   efectivo validada contra `calculateExpectedCash`; la cancelación de otro turno conserva el
+   `shiftId` original, registra `cancelledInShiftId` y `SALE_REFUND`, y queda bloqueada si la venta
+   ya tiene devoluciones (`SALE_NOT_CANCELLABLE`). `SALE_CANCEL` del mismo turno sigue siendo
+   informativo porque la venta cancelada deja de sumar en `cashSalesOf`; `SALE_REFUND` sí se resta
+   en `calculateExpectedCash`. Los reembolsos por `CARD`/`TRANSFER`/`VOUCHER` no generan movimiento
+   de caja; no hay edición de ventas canceladas ni CFDI/notas de crédito fiscales (fases futuras).

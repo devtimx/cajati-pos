@@ -1,3 +1,8 @@
+# Workflow opcional y no bloqueante.
+# CajaTi POS lo conserva documentado para quien desee ejecutar CI manualmente o en un fork.
+# Su ejecución en GitHub Actions se da por cerrada como pendiente del proyecto (2026-12-19):
+# las pruebas y builds pueden ejecutarse localmente (npm test, npm run build, npm run test:e2e,
+# cargo test --lib, smoke Tauri). Ver README.dev.md y specs/001-006.
 name: CI
 
 on:

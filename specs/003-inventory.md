@@ -1,6 +1,6 @@
 # 003 — Catálogo e inventario (Kardex y CSV)
 
-- **Estado:** Implementado (MVP v0.2), pendiente de aprobación formal.
+- **Estado:** Cerrado (MVP v0.2) — implementado y aprobado.
 - **Revisión:** 2026-12-15 — nota de atomicidad SQLite actualizada a la sesión transaccional nativa (autorizada por el propietario del proyecto).
 - **Revisión:** 2026-12-16 — nota de estado: persistencia SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri, primer administrador y respaldo no disponible en modos persistentes; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-16 — nota de estado: puente Rust verificado (compilación, 14 pruebas, ejecutable y migraciones) y respaldo/restauración nativa Tauri implementados; la restauración exige integridad, esquema y administrador activo; criterios de aceptación sin cambios.
@@ -9,15 +9,19 @@
 - **Revisión:** 2026-12-16 — nota de revisión autorizada: respaldo cifrado v2 (AES-256-GCM + PBKDF2-HMAC-SHA256) con lectura legacy v1 en Tauri, web OPFS y demo; descuentos manuales por línea con PIN en la UI de cobro; smoke E2E web OPFS automatizado (`npm run test:e2e`) que cubre alta de producto, entrada de inventario y persistencia; suite 158 pruebas/20 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-17 — nota de validación: alta de producto y ajuste de Kardex validados en la app Tauri de escritorio vía WebView2 CDP, con persistencia tras recarga, reinicio y restauración de respaldo; guardado/lectura nativo SAF de respaldo, `.sig` y CSV validado en emulador Android API 37 (manual, no CI); suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
 - **Revisión:** 2026-12-17 — nota de revisión autorizada: exportación CSV con diálogo nativo de guardado/lectura en Tauri (`plugin-dialog` + `plugin-fs`, permisos mínimos) y fallback web, con mensajes honestos al cancelar/fallar; las cancelaciones totales de venta devuelven stock mediante movimientos Kardex `RETURN` con `referenceType = 'SALE'`; instaladores MSI/NSIS, smoke Tauri y CI; suite 180 pruebas/21 archivos y 14 Rust; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-18 — nota de revisión autorizada (deuda técnica MVP): reactivación de productos inactivos solo para `ADMIN` (`ReactivateProduct`, auditoría `PRODUCT_REACTIVATE`, botón `Reactivar` en la UI); devoluciones parciales devuelven stock mediante Kardex `RETURN` con `referenceType = 'SALE_RETURN'` y `referenceId = returnId`, mientras la cancelación total conserva `referenceType = 'SALE'`/`referenceId = sale.id`; `SaleLine.unit` persiste en `sale_items.unit` (migración v2); suite 214 pruebas/23 archivos y 14 Rust; se conservan CA-01 a CA-10 y se agrega CA-11.
+- **Revisión:** 2026-12-19 — nota de alcance: la firma de código con CA, las certificaciones y el empaquetado/firma de distribución (MSI/NSIS, APK/AAB Android de release, tiendas) no son pendientes del proyecto y son responsabilidad de quien use o distribuya el proyecto; los instaladores locales se generan sin firma; criterios de aceptación sin cambios.
+- **Revisión:** 2026-12-19 — nota de cierre formal (autorizada por el propietario del proyecto): spec cerrada y aprobada sobre el MVP v0.2; CI (`.github/workflows/ci.yml`) queda como opcional y no bloqueante, con su ejecución en GitHub Actions dada por cerrada; las fases futuras (CFDI 4.0, sincronización remota, ESC/POS nativo, terminales de pago, impuestos configurables, etc.) quedan pendientes de decisión futura y no son deuda activa; criterios de aceptación sin cambios.
 - **Módulo:** `inventory` (Catálogo e Inventario).
 - **Fuente:** `cajati-pos-sdd-spec.md` §3, Módulo 2 (RF-02.1, RF-02.2, RF-02.3, RF-02.4).
 - **Depende de:** Módulo 1 (ventas generan movimientos `OUT_SALE`), Módulo 5 (roles).
 - **Implementación:**
   - Dominio y casos de uso: `src/core/domain/entities.ts`, `src/core/domain/inventory.ts`,
     `src/core/domain/product-csv.ts`, `src/core/validators/inventory.ts`,
-    `src/core/use-cases/inventory/*`.
+    `src/core/use-cases/inventory/*` (incluido `reactivate-product.ts`).
   - Puertos y adaptadores: `src/core/ports/repositories.ts`,
-    `src/infrastructure/repositories/in-memory/*`, `src/infrastructure/repositories/drizzle/*`.
+    `src/infrastructure/repositories/in-memory/*`, `src/infrastructure/repositories/drizzle/*`
+    (con `Clock` inyectado en escrituras).
   - UI: `src/ui/modules/inventory/InventoryPage.tsx`,
     `src/ui/modules/pos/PosPage.tsx` (catálogo de venta) y
     `src/ui/composition-root.ts`.
@@ -36,24 +40,28 @@ una proyección derivada que se actualiza en la misma transacción que el movimi
 
 ### Incluido
 
-- Alta, edición y baja lógica (`active = false`) de productos.
+- Alta, edición, baja lógica (`active = false`) y reactivación (`active = true`) de productos
+  (reactivación solo `ADMIN`, actualización 2026-12-18).
 - Atributos: nombre, SKU, código de barras, categoría, unidad (`PIECE`, `KG`, `LITER`, `PACKAGE`),
   costo, precio, precio/mínimo de mayoreo, IVA (16 %, 0 %, exento), IEPS porcentual y cuota fija,
   stock mínimo, control de inventario, claves SAT (`satProductKey`, `satUnitKey`).
 - Categorías resueltas por nombre sin distinguir mayúsculas; si no existen se crean.
 - Ajustes manuales de Kardex: `IN_PURCHASE`, `ADJUSTMENT` (con signo; negativo = merma/robo) y
-  `RETURN`; `OUT_SALE` queda reservado al cobro y las cancelaciones totales de venta generan
-  `RETURN` de forma automática.
+  `RETURN`; `OUT_SALE` queda reservado al cobro. Las devoluciones parciales de venta y las
+  cancelaciones totales generan `RETURN` automático (`referenceType = 'SALE_RETURN'` con
+  `referenceId = returnId` en devoluciones parciales; `referenceType = 'SALE'` con
+  `referenceId = saleId` en cancelaciones, actualización 2026-12-18).
+- La venta persiste la unidad del producto en `sale_items.unit` como snapshot histórico
+  (actualización 2026-12-18).
 - Importación CSV con validación completa y rechazo atómico; exportación CSV del catálogo completo.
   El guardado/lectura usa diálogo nativo en Tauri (o descarga/input en navegador) y una
   cancelación del diálogo muestra un aviso honesto sin afirmar que el archivo se guardó.
-- Página **Inventario** para consultar, buscar, crear/editar/baja, ajustar stock, ver Kardex,
-  importar y exportar.
+- Página **Inventario** para consultar, buscar, crear/editar/baja/reactivar, ajustar stock, ver
+  Kardex, importar y exportar.
 
 ### Fuera de alcance
 
 - Importación/exportación de Excel `.xlsx` (la entrega implementa CSV RFC 4180; ver riesgos).
-- Reactivación de productos dados de baja (no hay caso de uso ni botón en UI).
 - Impresión de etiquetas/códigos de barras, imágenes, variantes o multi-almacén.
 - Órdenes de compra, proveedores o cuentas por pagar.
 - Sincronización remota (`syncStatus` solo se marca localmente).
@@ -64,7 +72,7 @@ una proyección derivada que se actualiza en la misma transacción que el movimi
 
 | Actor | Permisos |
 | --- | --- |
-| Administrador | Crear/editar/dar de baja productos, ajustar Kardex, importar/exportar CSV, consultar catálogo y Kardex. |
+| Administrador | Crear/editar/dar de baja/reactivar productos, ajustar Kardex, importar/exportar CSV, consultar catálogo y Kardex. |
 | Supervisor / Cajero | Consultar catálogo y Kardex; el catálogo activo alimenta la pantalla **Caja**. No pueden escribir inventario. |
 | Sistema | Valida identidades únicas, calcula deltas de stock, rechaza stock negativo y audita cada escritura. |
 
@@ -113,8 +121,8 @@ export interface InventoryMovement {
   type: InventoryMovementType;
   quantity: number;                  // firmado: negativo solo en ADJUSTMENT
   unitCostCents: number;
-  referenceType: string | null;      // 'SALE' | 'IMPORT' | null
-  referenceId: string | null;
+  referenceType: string | null;      // 'SALE' | 'SALE_RETURN' | 'IMPORT' | null
+  referenceId: string | null;        // saleId, returnId o producto según origen
   notes: string | null;
   createdAt: Date;
   syncStatus: SyncStatus;
@@ -160,6 +168,16 @@ const inventoryAdjustmentSchema = z.object({
 const importProductsSchema = z.object({
   actorUserId: z.string().trim().min(1).max(64),
   csv: z.string().min(1).max(2_000_000),
+});
+
+const deactivateProductSchema = z.object({
+  actorUserId: z.string().trim().min(1).max(64),
+  productId: z.string().trim().min(1).max(64),
+});
+
+const reactivateProductSchema = z.object({
+  actorUserId: z.string().trim().min(1).max(64),
+  productId: z.string().trim().min(1).max(64),
 });
 
 const exportProductsSchema = z.object({
@@ -226,6 +244,18 @@ delta(ADJUSTMENT)  = cantidad con signo (negativo = merma)
   no se crea con el siguiente color de la paleta fija.
 - La baja lógica marca `active = false`; el producto desaparece del catálogo de venta, pero sigue
   en el listado de inventario y en el export CSV.
+- Reactivación (`ReactivateProduct`, actualización 2026-12-18): solo `ADMIN`; carga el producto
+  (`PRODUCT_NOT_FOUND`), marca `active = true`, `syncStatus = 'PENDING'`, actualiza `updatedAt`
+  con el `Clock` inyectado y audita `PRODUCT_REACTIVATE` con nombre y SKU; el producto vuelve al
+  catálogo activo de Caja conservando su stock y Kardex. El caso de uso es idempotente sobre un
+  producto ya activo (lo deja activo y audita la acción).
+- Devoluciones y stock (actualización 2026-12-18): `ReturnSale` devuelve stock de productos
+  inventariables con Kardex `RETURN`, cantidades y costos originales de la línea, `referenceType =
+  'SALE_RETURN'` y `referenceId = returnId`; la cancelación total (`CancelSale`) usa Kardex
+  `RETURN` con `referenceType = 'SALE'` y `referenceId = saleId`. Los productos sin
+  `trackInventory` no generan movimiento de stock.
+- Unidad histórica (actualización 2026-12-18): `SaleLine.unit` se persiste en `sale_items.unit`
+  como snapshot de la unidad vendida; los tickets y devoluciones conservan la unidad original.
 
 ### 5.1 CSV
 
@@ -262,7 +292,7 @@ delta(ADJUSTMENT)  = cantidad con signo (negativo = merma)
 
 ## 6. Flujos
 
-### 6.1 Alta / edición / baja
+### 6.1 Alta / edición / baja / reactivación
 
 1. Validar con Zod y verificar rol `ADMIN`.
 2. En alta: normalizar SKU/código vacíos a `null`, verificar identidad única, resolver/crear
@@ -272,7 +302,10 @@ delta(ADJUSTMENT)  = cantidad con signo (negativo = merma)
    producto y actualizar atributos sin tocar `stock` ni `active`.
 4. En baja: marcar `active = false`; el checkout rechaza productos inactivos con
    `PRODUCT_INACTIVE`.
-5. Auditar `PRODUCT_CREATE`, `PRODUCT_UPDATE` o `PRODUCT_DEACTIVATE`.
+5. En reactivación (`ReactivateProduct`): verificar rol `ADMIN`, cargar producto
+   (`PRODUCT_NOT_FOUND`), marcar `active = true`, `syncStatus = 'PENDING'`, actualizar `updatedAt`
+   y auditar `PRODUCT_REACTIVATE`.
+6. Auditar `PRODUCT_CREATE`, `PRODUCT_UPDATE`, `PRODUCT_DEACTIVATE` o `PRODUCT_REACTIVATE`.
 
 ### 6.2 Ajuste de Kardex
 
@@ -298,7 +331,8 @@ delta(ADJUSTMENT)  = cantidad con signo (negativo = merma)
 1. `InventoryPage` lista todos los productos con búsqueda por nombre, SKU o código; muestra
    insignias de total y stock bajo (`active && trackInventory && stock <= minStock`).
 2. Cada fila muestra costo, precio, stock con unidad, mínimo y acciones: Kardex (todos los
-   usuarios) y, para `ADMIN` en productos activos, ajustar stock, editar y dar de baja.
+   usuarios) y, para `ADMIN`, ajustar stock y editar en productos activos, dar de baja en activos
+   y **Reactivar** (botón `title="Reactivar"` con confirmación) en productos inactivos.
 3. **Ajustar stock** abre modal con tipo Entrada/Ajuste/Devolución, cantidad (negativa permitida
    solo en Ajuste), costo unitario (solo Entrada) y notas.
 4. **Kardex** consulta `inventory.listMovements(productId)` y muestra los movimientos; el modal
@@ -390,6 +424,15 @@ Y el Kardex posterior rechaza ajustes con PRODUCT_INACTIVE
 Y el producto sigue visible en listAll y en el export CSV
 ```
 
+```gherkin
+Dado un producto inactivo
+Cuando un administrador lo reactiva
+Entonces active pasa a true, syncStatus a PENDING y updatedAt se actualiza
+Y se audita PRODUCT_REACTIVATE y vuelve al catálogo de Caja
+Cuando un cajero o supervisor intenta reactivarlo o el producto no existe
+Entonces se rechaza con PERMISSION_DENIED o PRODUCT_NOT_FOUND sin modificarlo
+```
+
 ### CA-09 — Importación CSV atómica
 
 ```gherkin
@@ -415,6 +458,17 @@ Entonces el parser conserva el contenido exacto
 Y al exportar y reimportar el catálogo los productos y campos fiscales se conservan
 ```
 
+### CA-11 — Devoluciones y cancelación devuelven stock (actualización 2026-12-18)
+
+```gherkin
+Dada una venta con productos inventariables y no inventariables
+Cuando se registra una devolución parcial con ReturnSale
+Entonces solo los productos inventariables generan Kardex RETURN con referenceType SALE_RETURN y referenceId del return
+Y se conservan cantidad, costo y unidad originales de la línea
+Cuando se cancela totalmente la venta con CancelSale
+Entonces el stock regresado usa Kardex RETURN con referenceType SALE y referenceId de la venta
+```
+
 ---
 
 ## 8. Errores
@@ -422,12 +476,12 @@ Y al exportar y reimportar el catálogo los productos y campos fiscales se conse
 | Código | Causa |
 | --- | --- |
 | `PRODUCT_DUPLICATE` | SKU o código de barras ya usado por otro producto |
-| `PRODUCT_NOT_FOUND` | Producto inexistente en edición, baja o ajuste |
+| `PRODUCT_NOT_FOUND` | Producto inexistente en edición, baja, reactivación o ajuste |
 | `PRODUCT_INACTIVE` | Producto dado de baja en ajuste o venta |
 | `INVALID_INVENTORY_MOVEMENT` | `OUT_SALE` manual, cantidad cero, signo inválido, cantidad fuera de rango o producto sin control de inventario |
 | `INSUFFICIENT_STOCK` | Ajuste negativo que dejaría stock < 0 |
 | `INVALID_CSV` | Encabezados incompletos, CSV vacío, fila inválida o identidad repetida dentro del archivo |
-| `PERMISSION_DENIED` / `USER_INACTIVE` / `USER_NOT_FOUND` | Actor sin rol `ADMIN` o inactivo/inexistente |
+| `PERMISSION_DENIED` / `USER_INACTIVE` / `USER_NOT_FOUND` | Actor sin rol `ADMIN` (incluida la reactivación) o inactivo/inexistente |
 
 Los errores de Zod en los casos de uso se propagan como `ZodError` antes de abrir la unidad de
 trabajo.
@@ -436,10 +490,14 @@ trabajo.
 
 ## 9. Persistencia
 
-- Tablas existentes: `products`, `categories`, `inventory_movements`, `audit_logs`.
-- No se requiere migración nueva: el esquema Drizzle ya contiene `tax_*_basis_points`,
-  `wholesale_*`, claves SAT, `min_stock`, `track_inventory`, `active`, `updated_at` y
-  `sync_status`; la migración `0000_great_blockbuster.sql` ya las incluye.
+- Tablas existentes: `products`, `categories`, `inventory_movements`, `audit_logs` (16 tablas en
+  el esquema Drizzle).
+- La migración `0000_great_blockbuster.sql` incluye `tax_*_basis_points`, `wholesale_*`, claves
+  SAT, `min_stock`, `track_inventory`, `active`, `updated_at` y `sync_status`; la migración v2
+  (`0001_deep_scarecrow.sql` Drizzle / `src-tauri/migrations/0001_sale_returns.sql`) agrega
+  `sale_items.unit` y las tres tablas de devoluciones. Verificada con
+  `cargo test --manifest-path src-tauri/Cargo.toml --lib` (14 pruebas, incluida la actualización
+  de versión 1→2).
 - `inventory_movements` es solo inserción (inmutable); `products` guarda la proyección y se
   actualiza en la misma transacción que el movimiento.
 - En memoria el rollback es atómico por snapshot. En SQLite la unidad de trabajo Drizzle está
@@ -450,7 +508,8 @@ trabajo.
 - Actualización 2026-12-16: la UI ya consume el adaptador Drizzle mediante `bootstrapApp()`:
   SQLite Wasm/OPFS en navegador, SQLite nativo en Tauri y seed en memoria solo con `?demo=1` (o
   fallback `:memory:` con aviso si falta OPFS). Los repositorios Drizzle implementan los
-  contratos de productos, categorías, inventario y auditoría.
+  contratos de productos, categorías, inventario y auditoría y reciben un `Clock` inyectado
+  (`SystemClock` en el composition root) para los timestamps de escritura.
 
 ---
 
@@ -458,6 +517,9 @@ trabajo.
 
 - `src/core/use-cases/inventory/inventory.test.ts`:
   - Permisos de escritura solo para administrador; stock inicial cero en alta.
+  - Reactivación de productos inactivos solo por `ADMIN` (`PRODUCT_REACTIVATE`, vuelve al catálogo
+    activo), rechazo a cajero/supervisor y producto inexistente (`PERMISSION_DENIED`/
+    `PRODUCT_NOT_FOUND`).
   - Reutilización de categorías sin duplicar (sin distinguir mayúsculas).
   - Rechazo de SKU/código duplicados (incluidos inactivos) y actualización de producto sin tocar
     stock ni permitir identidades ajenas.
@@ -470,17 +532,23 @@ trabajo.
   - Importación CSV: creación/actualización, categorías, movimientos `IMPORT`, rechazo atómico
     con filas inválidas, encabezados incompletos, SKU repetidos, stock negativo, comillas/comas/
     saltos de línea escapados y export/reimportación del catálogo completo.
-- Estado verificado de la suite completa (actualización 2026-12-17): **180 pruebas en verde** en
-  21 archivos (`npm test`), 14 pruebas Rust (`cargo test --lib`), `npx tsc --noEmit`, `npm run
-  build`, build Tauri debug/release, instaladores MSI/NSIS y smoke Tauri limpios.
+- Devoluciones parciales y cancelación total con Kardex `RETURN`: cubiertas en
+  `src/core/domain/returns.test.ts`, `src/core/use-cases/checkout/return-sale.test.ts` y
+  `src/core/use-cases/checkout/cancel-sale.test.ts` (solo inventariables, costos/cantidad
+  originales, `SALE_RETURN` vs `SALE`, rollback).
+- Estado verificado de la suite completa (actualización 2026-12-19): **214 pruebas en verde** en
+  23 archivos (`npm test`), 14 pruebas Rust (`cargo test --lib`, migración v2), `npx tsc --noEmit`,
+  `npm run build`, smoke E2E web v3, smoke Tauri de escritorio y revalidación nativa del respaldo
+  v3/Ed25519 (73 aserciones) sobre el build Tauri debug actual.
 - `src/infrastructure/repositories/drizzle/drizzle-repositories.test.ts` (regresión con
   `node:sqlite`): el join de producto devuelve `products.name` como nombre y `categories.name`
   como categoría (`category_name`), sin colisión en filas-objeto.
 - Smoke E2E web OPFS automatizado (`npm run test:e2e`, `scripts/e2e-smoke.mjs`): en Chrome/Edge
   headless crea producto, registra entrada de inventario (Kardex), abre turno, vende con descuentos
-  autorizados y cancela una venta con devolución de stock, y verifica persistencia del catálogo tras
-  recargar y restaurar un respaldo cifrado con firma `.sig`. El flujo de UI de inventario no se
-  ejecuta dentro de Vitest (entorno Node).
+  autorizados, cancela una venta con devolución de stock y verifica persistencia del catálogo tras
+  recargar y restaurar un respaldo cifrado v3 con `.sig` Ed25519 y código de recuperación. No
+  cubre devoluciones parciales, reactivación de productos ni importación/exportación CSV desde UI.
+  El flujo de UI de inventario no se ejecuta dentro de Vitest (entorno Node).
 
 ---
 
@@ -497,10 +565,17 @@ trabajo.
    alta de producto y el ajuste de Kardex se validaron en la app Tauri de escritorio el 2026-12-17
    vía WebView2 CDP (incluida persistencia tras recargar, reiniciar y restaurar respaldo); el
    guardado nativo SAF del CSV se validó el 2026-12-17 en emulador Android API 37 (incluida la
-   cancelación del diálogo con aviso honesto y sin archivo escrito; validación manual, no CI).
-3. **Sin reactivación de productos.** La baja lógica es terminal en la UI y no existe caso de uso
-   `ReactivateProduct`; la importación CSV puede actualizar un producto inactivo pero conserva
-   `active = false`.
+   cancelación del diálogo con aviso honesto y sin archivo escrito; validación manual, no CI). La
+   migración v2 que agrega `sale_items.unit` está cubierta por 14 pruebas Rust y la suite del
+   worker web. Actualización 2026-12-19: smoke Tauri de escritorio y revalidación nativa del
+   respaldo v3/Ed25519 (73 aserciones) ejecutados sobre el build actual; CI
+   (`.github/workflows/ci.yml`) es opcional y no bloqueante, con su ejecución en GitHub Actions dada
+   por cerrada. La repetición manual de la validación SAF Android sobre el build v3/Ed25519 queda
+   como verificación manual opcional (no automatizada).
+3. **Reactivación de productos (resuelto 2026-12-18).** `ReactivateProduct` permite a `ADMIN`
+   reactivar productos inactivos con auditoría `PRODUCT_REACTIVATE` y botón `Reactivar` en
+   Inventario; conserva stock/Kardex y vuelve al catálogo de Caja. No hay borrado físico ni
+   historial visual de altas/bajas más allá de la auditoría.
 4. **Sin impresión de etiquetas ni ESC/POS.** El Kardex y export CSV son la salida operativa.
 5. **Alertas de stock bajo pasivas.** Se muestran en Inventario, Reportes y en el evento
    `sale.completed`; no hay notificaciones externas ni reposición automática.
